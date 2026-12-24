@@ -1180,7 +1180,7 @@ async def test_unported_image_forms_are_refused(request_: Any) -> None:
 @pytest.mark.parametrize(
     "changes",
     [
-        {"mode": video_api.Mode.I2V, "start_image": None},
+        {"mode": video_api.Mode.I2V, "start_image_ref_name": "hero.png"},
         {"count": 2},
         {"aspect": video_api.Aspect.SQUARE},
         {"reference_entities": ("e1",)},
@@ -1315,7 +1315,7 @@ async def test_an_approved_gate_that_never_turns_read_only_is_drift() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("counts", "missing"),
-    [([0], "editor"), ([1, 0], "submit")],  # editor, submit
+    [([0, 0], "editor"), ([0, 1, 0], "submit")],  # last_reply, editor, submit
 )
 async def test_a_missing_editor_or_submit_is_drift_before_anything_is_sent(
     counts: list[int], missing: str
@@ -1328,7 +1328,7 @@ async def test_a_missing_editor_or_submit_is_drift_before_anything_is_sent(
     page.keyboard = MagicMock(press=AsyncMock(), insert_text=AsyncMock())
     with pytest.raises(UiSelectorDriftError, match=f"{missing} .* missing") as info:
         await aoc.AgentOnlyComposer()._submit(page, "a cat")  # pyright: ignore[reportPrivateUsage]
-    assert loc.click.await_count == (len(counts) > 1)
+    assert loc.click.await_count == (len(counts) > 2)
     assert info.value.charged == "no"  # #1320: the submit was never clicked
 
 

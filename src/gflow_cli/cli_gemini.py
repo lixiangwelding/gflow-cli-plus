@@ -1221,3 +1221,486 @@ def gemini_task_harvest(
     code = _task_harvest_exit_code(data)
     if code != 0:
         sys.exit(code)
+
+
+def _validate_non_negative_float(
+    _ctx: click.Context, param: click.Parameter, value: float
+) -> float:
+    if not math.isfinite(value) or value < 0.0:
+        raise click.BadParameter("must be a finite number (>= 0).", param=param)
+    return value
+
+
+def _validate_tab_concurrency(
+    _ctx: click.Context, param: click.Parameter, value: int
+) -> int:
+    if value < 1 or value > 16:
+        raise click.BadParameter("must be between 1 and 16.", param=param)
+    return value
+
+
+def _print_task_submit_batch_summary(data: dict[str, Any]) -> None:
+    ok = bool(data.get("ok"))
+    partial = bool(data.get("partial"))
+    style = "bold green" if ok else ("bold yellow" if partial else "bold red")
+    label = "completed" if ok else ("partial" if partial else "failed")
+    console.print(
+        f"[{style}]Gemini task-submit-batch ({label}):[/{style}] "
+        f"total={data.get('total', 0)} "
+        f"submitted={data.get('submitted_count', 0)} "
+        f"failed={data.get('failed_count', 0)} "
+        f"deferred={data.get('deferred_count', 0)} "
+        f"(concurrency={data.get('concurrency', 1)})"
+    )
+    for item in data.get("items") or []:
+        if isinstance(item, dict) and item.get("ok"):
+            console.print(
+                f"  [dim][tab {item.get('tab_index', 0)}] {escape(str(item.get('id')))}: "
+                f"{escape(str(item.get('task_url') or item.get('chat_url') or ''))}[/dim]"
+            )
+    if data.get("stop_error_code"):
+        stop_code = escape(str(data["stop_error_code"]))
+        stop_detail = escape(str(data.get("stop_detail") or ""))
+        err_console.print(f"[red]Stopped ({stop_code}):[/red] {stop_detail}")
+    _print_warnings(data.get("warnings") or [])
+
+
+def _print_task_harvest_batch_summary(data: dict[str, Any]) -> None:
+    ok = bool(data.get("ok"))
+    running_cnt = int(data.get("running_count") or 0)
+    failed_cnt = int(data.get("failed_count") or 0)
+    style = (
+        "bold green"
+        if ok
+        else ("bold cyan" if (failed_cnt == 0 and running_cnt > 0) else "bold yellow")
+    )
+    label = (
+        "completed"
+        if ok
+        else ("running" if (failed_cnt == 0 and running_cnt > 0) else "partial/failed")
+    )
+    console.print(
+        f"[{style}]Gemini task-harvest-batch ({label}):[/{style}] "
+        f"total={data.get('total', 0)} "
+        f"completed={data.get('completed_count', 0)} "
+        f"running={running_cnt} "
+        f"incomplete={data.get('incomplete_count', 0)} "
+        f"failed={failed_cnt} "
+        f"(concurrency={data.get('concurrency', 1)})"
+    )
+    if data.get("stop_error_code"):
+        stop_code = escape(str(data["stop_error_code"]))
+        stop_detail = escape(str(data.get("stop_detail") or ""))
+        err_console.print(f"[red]Stopped ({stop_code}):[/red] {stop_detail}")
+    _print_warnings(data.get("warnings") or [])
+
+
+@spends_credits(False)
+@gemini.command(
+    "task-submit-batch",
+    short_help="Submit multiple Gemini Ultra Cloud Tasks concurrently across parallel tabs.",
+)
+@click.option(
+    "--manifest",
+    "manifest_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, readable=True, resolve_path=True, path_type=Path),
+    help="Path to JSON manifest (list of task items or {\"items\": [...]}).",
+)
+@click.option(
+    "--concurrency",
+    default=4,
+    show_default=True,
+    type=int,
+    callback=_validate_tab_concurrency,
+    help="Maximum parallel Chrome tabs inside the single browser window (1..16).",
+)
+@click.option(
+    "--tab-stagger",
+    "tab_stagger",
+    default=3.5,
+    show_default=True,
+    type=float,
+    callback=_validate_non_negative_float,
+    help="Seconds to stagger DOM/file-upload actions across tabs so file choosers never race.",
+)
+@click.option(
+    "--profile",
+    default=DEFAULT_GEMINI_PROFILE,
+    show_default=True,
+    envvar="GFLOW_CLI_GEMINI_PROFILE",
+    help="Isolated Gemini profile name.",
+)
+@click.option(
+    "--timeout",
+    default=150,
+    show_default=True,
+    type=int,
+    callback=_validate_positive_timeout,
+    help="Per-tab maximum seconds to wait for task submission and URL resolution.",
+)
+@click.option(
+    "--allow-flow-overlap",
+    "allow_flow_overlap",
+    is_flag=True,
+    default=False,
+    help="Allow execution even if linked Flow profile ledger has recent activity.",
+)
+@click.option(
+    "--headed/--headless",
+    default=True,
+    show_default=True,
+    help="Run real Chrome visibly (--headed, safer against Google WAF) or hidden (--headless).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON on stdout.")
+def gemini_task_submit_batch(
+    manifest_path: Path,
+    concurrency: int,
+    tab_stagger: float,
+    profile: str,
+    timeout: int,
+    allow_flow_overlap: bool,
+    headed: bool,
+    as_json: bool,
+) -> None:
+    """Submit multiple async Gemini Ultra Cloud Tasks in parallel Chrome tabs."""
+    from gflow_cli.gemini import (
+        GeminiConfigError,
+        load_task_submit_batch_manifest,
+        submit_tasks_concurrent,
+    )
+
+    profile_name = _validate_profile(profile)
+    try:
+        items = load_task_submit_batch_manifest(manifest_path)
+    except (GeminiConfigError, ValueError, OSError) as exc:
+        raise click.UsageError(f"Invalid --manifest {manifest_path}: {exc}") from exc
+
+    result = _run_gemini_coro(
+        lambda: submit_tasks_concurrent(
+            items,
+            profile=profile_name,
+            concurrency=concurrency,
+            tab_stagger_seconds=tab_stagger,
+            timeout_seconds=timeout,
+            headless=not headed,
+            allow_flow_overlap=allow_flow_overlap,
+        ),
+        cli_command="gemini task-submit-batch",
+        as_json=as_json,
+    )
+    data = result.to_dict()
+    ok = bool(data.get("ok"))
+    partial = bool(data.get("partial"))
+    status_str = "ok" if ok else ("partial" if partial else "fail")
+    if as_json:
+        json_output.emit(
+            {
+                "status": status_str,
+                "command": "gemini task-submit-batch",
+                **data,
+            }
+        )
+    else:
+        _print_task_submit_batch_summary(data)
+
+    stop_code = data.get("stop_exit_code")
+    if isinstance(stop_code, int) and stop_code > 0:
+        sys.exit(stop_code)
+    if not ok and not partial:
+        sys.exit(1)
+
+
+@spends_credits(False)
+@gemini.command(
+    "task-harvest-batch",
+    short_help="Poll and harvest multiple Gemini Ultra Cloud Task URLs in parallel tabs.",
+)
+@click.option(
+    "--manifest",
+    "manifest_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, readable=True, resolve_path=True, path_type=Path),
+    help="Path to JSON manifest (list of harvest items or {\"items\": [...]}).",
+)
+@click.option(
+    "--concurrency",
+    default=4,
+    show_default=True,
+    type=int,
+    callback=_validate_tab_concurrency,
+    help="Maximum parallel Chrome tabs polling & downloading tasks simultaneously (1..16).",
+)
+@click.option(
+    "--wait-timeout",
+    "wait_timeout",
+    default=1200,
+    show_default=True,
+    type=int,
+    callback=_validate_non_negative_int,
+    help="Default seconds to wait per Cloud Task (0 = non-blocking status poll across tabs).",
+)
+@click.option(
+    "--poll-interval",
+    "poll_interval",
+    default=25.0,
+    show_default=True,
+    type=float,
+    callback=_validate_positive_float,
+    help="Default polling interval in seconds per tab while waiting for completion.",
+)
+@click.option(
+    "--download-timeout",
+    "download_timeout",
+    default=90,
+    show_default=True,
+    type=int,
+    callback=_validate_positive_timeout,
+    help="Default per-image full-size download timeout in seconds.",
+)
+@click.option(
+    "--profile",
+    default=DEFAULT_GEMINI_PROFILE,
+    show_default=True,
+    envvar="GFLOW_CLI_GEMINI_PROFILE",
+    help="Isolated Gemini profile name.",
+)
+@click.option(
+    "--allow-flow-overlap",
+    "allow_flow_overlap",
+    is_flag=True,
+    default=False,
+    help="Allow harvest even if linked Flow profile ledger has recent activity.",
+)
+@click.option(
+    "--headed/--headless",
+    default=True,
+    show_default=True,
+    help="Run real Chrome visibly (--headed, safer against Google WAF) or hidden (--headless).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON on stdout.")
+def gemini_task_harvest_batch(
+    manifest_path: Path,
+    concurrency: int,
+    wait_timeout: int,
+    poll_interval: float,
+    download_timeout: int,
+    profile: str,
+    allow_flow_overlap: bool,
+    headed: bool,
+    as_json: bool,
+) -> None:
+    """Poll and harvest multiple async Gemini Ultra Cloud Tasks in parallel Chrome tabs."""
+    from gflow_cli.gemini import (
+        GeminiConfigError,
+        harvest_tasks_concurrent,
+        load_task_harvest_batch_manifest,
+    )
+
+    profile_name = _validate_profile(profile)
+    try:
+        items = load_task_harvest_batch_manifest(manifest_path)
+    except (GeminiConfigError, ValueError, OSError) as exc:
+        raise click.UsageError(f"Invalid --manifest {manifest_path}: {exc}") from exc
+
+    result = _run_gemini_coro(
+        lambda: harvest_tasks_concurrent(
+            items,
+            profile=profile_name,
+            concurrency=concurrency,
+            wait_timeout=wait_timeout,
+            poll_interval=poll_interval,
+            download_timeout=download_timeout,
+            headless=not headed,
+            allow_flow_overlap=allow_flow_overlap,
+        ),
+        cli_command="gemini task-harvest-batch",
+        as_json=as_json,
+    )
+    data = result.to_dict()
+    ok = bool(data.get("ok"))
+    partial = bool(data.get("partial"))
+    running_cnt = int(data.get("running_count") or 0)
+    failed_cnt = int(data.get("failed_count") or 0)
+    if ok:
+        status_str = "ok"
+    elif failed_cnt == 0 and running_cnt > 0:
+        status_str = "running"
+    elif partial:
+        status_str = "partial"
+    else:
+        status_str = "fail"
+
+    if as_json:
+        json_output.emit(
+            {
+                "status": status_str,
+                "command": "gemini task-harvest-batch",
+                **data,
+            }
+        )
+    else:
+        _print_task_harvest_batch_summary(data)
+
+    stop_code = data.get("stop_exit_code")
+    if isinstance(stop_code, int) and stop_code > 0:
+        sys.exit(stop_code)
+    if failed_cnt > 0 and not partial:
+        sys.exit(1)
+
+
+@spends_credits(False)
+@gemini.command(
+    "quota",
+    short_help="Inspect rolling 5h & 7d Gemini Ultra quota usage, saturation & auto-saturator.",
+)
+@click.option(
+    "--profile",
+    default=DEFAULT_GEMINI_PROFILE,
+    show_default=True,
+    envvar="GFLOW_CLI_GEMINI_PROFILE",
+    help="Isolated Gemini profile name.",
+)
+@click.option(
+    "--set-5h-budget",
+    "set_5h_budget",
+    default=None,
+    type=int,
+    callback=_validate_optional_positive_int,
+    help="Persist a custom rolling 5-hour task budget ceiling.",
+)
+@click.option(
+    "--set-7d-budget",
+    "set_7d_budget",
+    default=None,
+    type=int,
+    callback=_validate_optional_positive_int,
+    help="Persist a custom rolling 7-day weekly task budget ceiling.",
+)
+@click.option(
+    "--backfill",
+    "backfill_path",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, readable=True, resolve_path=True, path_type=Path),
+    help="Idempotently backfill a JSON list of historical quota events.",
+)
+@click.option(
+    "--clear-banner",
+    "clear_banner",
+    is_flag=True,
+    default=False,
+    help="Clear any cached passive Web DOM quota banner.",
+)
+@click.option(
+    "--clear-quarantine",
+    "clear_quarantine",
+    is_flag=True,
+    default=False,
+    help="Clear the selected profile after human verification. Shared pauses expire separately.",
+)
+@click.option(
+    "--live-probe",
+    "live_probe",
+    is_flag=True,
+    default=False,
+    help="Open 1 Chrome tab on gemini.google.com/app to probe live 5h & weekly quota signals.",
+)
+@click.option(
+    "--headed/--headless",
+    default=True,
+    show_default=True,
+    help="Browser visibility when --live-probe is enabled.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON on stdout.")
+def gemini_quota(
+    profile: str,
+    set_5h_budget: int | None,
+    set_7d_budget: int | None,
+    backfill_path: Path | None,
+    clear_banner: bool,
+    clear_quarantine: bool,
+    live_probe: bool,
+    headed: bool,
+    as_json: bool,
+) -> None:
+    """View or configure rolling 5h & 7d Gemini Ultra quota telemetry and saturation advice."""
+    from gflow_cli.gemini import GeminiQuotaTracker, clear_profile_quarantine, probe_live_quota
+
+    profile_name = _validate_profile(profile)
+    tracker = GeminiQuotaTracker()
+
+    risk_cleared_snap: dict[str, Any] | None = None
+    if clear_quarantine:
+        risk_cleared_snap = clear_profile_quarantine(profile_name)
+
+    backfill_summary: dict[str, Any] | None = None
+    if backfill_path is not None:
+        try:
+            raw_bf = json.loads(backfill_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise click.UsageError(f"Invalid --backfill JSON {backfill_path}: {exc}") from exc
+        if isinstance(raw_bf, dict) and isinstance(raw_bf.get("events"), list):
+            ev_list = raw_bf["events"]
+        elif isinstance(raw_bf, list):
+            ev_list = raw_bf
+        else:
+            raise click.UsageError(
+                f"--backfill {backfill_path} must be a JSON list or {{\"events\": [...]}}."
+            )
+        backfill_summary = tracker.record_events_batch(profile_name, ev_list)
+
+    if set_5h_budget is not None or set_7d_budget is not None or clear_banner:
+        snapshot = tracker.update_budgets(
+            profile_name,
+            target_5h_budget_tasks=set_5h_budget,
+            target_7d_budget_tasks=set_7d_budget,
+            clear_banner=clear_banner,
+        )
+    else:
+        snapshot = tracker.get_quota_snapshot(profile_name)
+
+    if live_probe:
+        snapshot = _run_gemini_coro(
+            lambda: probe_live_quota(profile=profile_name, headless=not headed),
+            cli_command="gemini quota",
+            as_json=as_json,
+        )
+
+    if backfill_summary is not None:
+        snapshot["backfill"] = backfill_summary
+    if risk_cleared_snap is not None:
+        snapshot["quarantine_cleared"] = risk_cleared_snap.pop("manual_quarantine_cleared")
+        snapshot["risk"] = risk_cleared_snap
+
+    if as_json:
+        json_output.emit(
+            {
+                "status": "ok",
+                "command": "gemini quota",
+                **snapshot,
+            }
+        )
+        return
+
+    w5 = snapshot["window_5h"]
+    w7 = snapshot["window_7d"]
+    rec = snapshot["auto_saturator_recommendation"]
+    console.print(f"[bold]Gemini Quota ({escape(profile_name)}):[/bold]")
+    console.print(
+        f"  5h rolling : {w5['used_tasks']}/{w5['effective_cap_tasks']} tasks "
+        f"({w5['utilization_pct']}%, {w5['used_images']} imgs, "
+        f"rate={w5['burn_rate_tasks_per_hr']}/h)"
+    )
+    console.print(
+        f"  7d rolling : {w7['used_tasks']}/{w7['effective_cap_tasks']} tasks "
+        f"({w7['utilization_pct']}%, {w7['used_images']} imgs, "
+        f"pacing={escape(str(w7['pacing_health']))})"
+    )
+    console.print(
+        f"  saturator  : [cyan]{escape(str(rec['mode']))}[/cyan] -> "
+        f"tabs={rec['recommended_tabs']} in_flight={rec['recommended_max_in_flight']}"
+    )
+    if snapshot.get("web_quota_banner"):
+        console.print(
+            f"  [yellow]web_banner : {escape(str(snapshot['web_quota_banner']))}[/yellow]"
+        )

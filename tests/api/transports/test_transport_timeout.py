@@ -103,5 +103,7 @@ async def test_transport_raises_timeout_error_when_io_hangs(
             request=req,
         )
     elapsed = time.monotonic() - t0
-    # At or after the budget: it was this budget that fired, not something earlier.
-    assert _BUDGET_S <= elapsed < 5.0, f"expected the {_BUDGET_S} s budget; took {elapsed:.2f} s"
+    # At or after the budget (minus 1 Windows 15.6ms timer tick): it was this budget that fired.
+    assert (_BUDGET_S - 0.02) <= elapsed < 5.0, (
+        f"expected the {_BUDGET_S} s budget; took {elapsed:.2f} s"
+    )

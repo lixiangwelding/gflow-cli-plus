@@ -612,6 +612,56 @@ async def _verify_migrated_host_fallback(
     )
 
 
+async def _verify_via_resident_cdp(
+    profile_dir: Path,
+    *,
+    source: str,
+) -> FlowSessionStatus | None:
+    """Read-only Flow session check via an already-running resident Chrome CDP port.
+
+    Prevents Windows Chrome SQLite lock / ``ProcessSingleton`` failures in ``gflow auth status``
+    when resident Chrome (e.g. ``default :9242`` or ``ultra2_flow :9245``) is open.
+    """
+    from gflow_cli.resident_cdp import (  # noqa: PLC0415
+        is_resident_cdp_auto_probe_enabled,
+        probe_cdp_version,
+        probe_human_verification_cleared,
+        resolve_resident_cdp_port,
+    )
+
+    if not is_resident_cdp_auto_probe_enabled():
+        return None
+    cdp_port = resolve_resident_cdp_port(profile_dir.name)
+    if await asyncio.to_thread(probe_cdp_version, cdp_port, timeout=0.8) is None:
+        return None
+    try:
+        from playwright.async_api import async_playwright  # noqa: PLC0415
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            if not browser.contexts:
+                return None
+            ctx = browser.contexts[0]
+            cookies = await ctx.cookies()
+        if not has_migrated_app_session(cookies):
+            return None
+        probe = await asyncio.to_thread(
+            probe_human_verification_cleared,
+            profile_dir.name,
+            cdp_port,
+            timeout=2.5,
+        )
+        if probe.get("cleared"):
+            return FlowSessionStatus(
+                outcome=FlowSessionOutcome.AUTHENTICATED,
+                user_email=None,
+                source=source,
+            )
+    except Exception as exc:  # noqa: BLE001 — fall through to normal httpx path
+        logger.debug("auth_resident_cdp_probe_skipped", source=source, error=type(exc).__name__)
+    return None
+
+
 async def verify_flow_profile(
     profile_dir: Path,
     *,
@@ -628,6 +678,10 @@ async def verify_flow_profile(
     a migrated-host fallback probe runs (see _verify_migrated_host_fallback).
     """
     _validate_profile_in_home(profile_dir)
+
+    resident_verdict = await _verify_via_resident_cdp(profile_dir, source=source)
+    if resident_verdict is not None:
+        return resident_verdict
 
     status_code: int
     body: str

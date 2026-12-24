@@ -1019,7 +1019,15 @@ async def _project_snapshot(
     page: Page, project_id: str, *, upload_name: str | None = None
 ) -> tuple[str, list[dict[str, str]]]:
     """Read persisted project state in a fresh tab without resetting the composer."""
-    probe = await page.context.new_page()
+    from gflow_cli.resident_cdp import (
+        create_silent_background_page,
+        is_browser_window_minimized,
+        keep_window_minimized_if_silent,
+    )
+
+    browser = getattr(page.context, "browser", None)
+    was_min = await is_browser_window_minimized(browser) if browser is not None else False
+    probe = await create_silent_background_page(page.context, browser=browser)
     try:
         await probe.goto(
             MIGRATED_PROJECT_URL.format(project_id=project_id),
@@ -1060,7 +1068,9 @@ async def _project_snapshot(
         return await field.input_value(), tiles
     finally:
         await probe.close()
-        await page.bring_to_front()  # the composer's typing and `@` picker need focus
+        await page.bring_to_front()
+        if browser is not None:
+            await keep_window_minimized_if_silent(browser, was_minimized=was_min)
 
 
 def _first_uuid(text: str) -> str | None:

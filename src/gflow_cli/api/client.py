@@ -92,6 +92,12 @@ from gflow_cli.errors import (
 from gflow_cli.errors import (
     WafRejectionError as WafRejectionError,  # read here by scripts/dev/spike_patchright.py
 )
+from gflow_cli.live_browser_telemetry import (
+    _active_flow_telemetry,  # pyright: ignore[reportPrivateUsage]
+    is_window_desktop_visible,
+    resolve_effective_headless,
+    resolve_effective_window_position,
+)
 from gflow_cli.profile_lease import ProfileLease
 from gflow_cli.winsec import ensure_profile_hardened
 
@@ -182,9 +188,15 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         core path. The returned dict is identical to the previous inline call,
         plus an optional ``record_har_path`` when ``GFLOW_CLI_HAR_PATH`` is set.
         """
+        effective_headless = resolve_effective_headless(self.headless)
+        effective_pos = resolve_effective_window_position(self.settings.browser_window_position)
+        self._live_telemetry.headed = is_window_desktop_visible(
+            headless=effective_headless,
+            window_position=effective_pos,
+        )
         kwargs: JsonObject = {
             "user_data_dir": str(self.profile_dir),
-            "headless": self.headless,
+            "headless": effective_headless,
             "viewport": {"width": 1280, "height": 720},
             "locale": "en-US",
             "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
@@ -210,7 +222,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                 "--password-store=basic",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-dev-shm-usage",
-                *window_position_args(self.settings.browser_window_position),
+                *window_position_args(effective_pos),
                 *disable_features_args(),
             ],
             **browser_proxy_kwargs(self.settings.browser_proxy),
@@ -438,6 +450,15 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                 if ref is not None and exc.incident_ref is None:
                     exc.incident_ref = ref
             raise
+        self._telemetry_active = True
+        if self._telemetry_ctx_token is None:
+            self._telemetry_ctx_token = _active_flow_telemetry.set(self._live_telemetry)
+        await self._live_telemetry.emit(
+            state="launching",
+            action="flow_bootstrap",
+            detail="Launching Flow Chrome persistent context",
+            reset_timer=True,
+        )
         # Guard AFTER the lease (#478 review): during an opt-in lease wait the
         # holder rewrites 'Last Version' exactly as it releases, so a
         # pre-wait check would validate a stale value (TOCTOU). A raise here
@@ -486,14 +507,50 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # re-minting reCAPTCHA inside each retry loop on the worker's own
         # Page; no session-id work happens in T2.)
         await self._bootstrap_and_resolve_locale()
+        await self._live_telemetry.emit(
+            state="running",
+            action="flow_ready",
+            detail="Flow studio editor session ready",
+            page=self._page,
+            force_screenshot=True,
+        )
 
         # --- Step 2: Resolve and set up transport, passing the live Page so
         # S1 can share this context rather than opening its own.
         await self._setup_transport()
 
     async def _launch_persistent_context(self, kwargs: JsonObject) -> BrowserContext:
-        """Launch the context and classify profile access versus contention failures."""
+        """Launch the context (or attach to resident CDP Chrome when keep-open is enabled)."""
         assert self._pw is not None
+        from gflow_cli.resident_cdp import (  # noqa: PLC0415
+            ensure_and_connect_resident_cdp,
+            should_use_resident_cdp,
+        )
+
+        if should_use_resident_cdp(
+            self.profile_dir.name, headless=bool(kwargs.get("headless", False))
+        ):
+            proxy_cfg = kwargs.get("proxy")
+            proxy_srv = (
+                str(proxy_cfg.get("server"))
+                if isinstance(proxy_cfg, dict) and proxy_cfg.get("server")
+                else None
+            )
+            exec_path = kwargs.get("executable_path")
+            browser, context, _port = await ensure_and_connect_resident_cdp(
+                self._pw,
+                profile=self.profile_dir.name,
+                profile_dir=self.profile_dir,
+                start_url="https://flow.google.com/",
+                proxy=proxy_srv,
+                chrome_executable=str(exec_path) if exec_path else None,
+            )
+            self._cdp_browser = browser
+            self._resident_cdp_attached = True
+            return context
+
+        self._cdp_browser = None
+        self._resident_cdp_attached = False
         try:
             return await self._pw.chromium.launch_persistent_context(**kwargs)
         except Exception as exc:
@@ -670,7 +727,18 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # "complete" (har-honesty contract, design §5.6).
         close_result = [False]
         try:
-            if self._context is not None:
+            resident_attached = bool(getattr(self, "_resident_cdp_attached", False))
+            if self._telemetry_active:
+                await self._live_telemetry.mark_idle(
+                    detail=(
+                        "Flow resident Chrome open (CDP detached)"
+                        if resident_attached
+                        else "Flow browser closed (idle)"
+                    ),
+                    page=self._page,
+                )
+                self._telemetry_active = False
+            if self._context is not None and not resident_attached:
                 # Bounded close + force-close fallback (issue #293) — shared
                 # with the transports' own-context teardowns via _engine.
                 context = self._context
@@ -687,22 +755,14 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                     )
                     or cancelled
                 )
-                # HAR files hold live auth cookies/bearer tokens — higher
-                # sensitivity than the CDP lockfile the (now-removed) packaged
-                # CDP lifecycle used to harden in browser_manager.py. Playwright
-                # writes the HAR lazily on this close, so this is the earliest
-                # point the file exists; best-effort only (never fail teardown
-                # over a permission tweak). Belongs on the context-present path:
-                # a context was launched, so the HAR was written here.
                 if self.settings.har_path is not None:
                     try:
                         self.settings.har_path.chmod(0o600)
                     except OSError:
                         logger.warning("client.har_chmod_failed", exc_info=True)
             else:
-                # No context was ever launched (metadata-only incidents):
-                # nothing to flush, so finalization state is trivially clean.
                 close_result[0] = True
+            self._resident_cdp_attached = False
             # Context close established the HAR state — finalize every staged
             # manifest now (design §6.2 step 8). Bounded + shielded like every
             # teardown step; finalize_all itself never raises, so it cannot
@@ -738,11 +798,18 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             self._page_queue = None
             self._page = None
             self._context = None
+            self._cdp_browser = None
             self._pw = None
             # Release the profile lease LAST — after the context is closed and
             # the driver stopped — so the profile dir is genuinely free before
             # another process can acquire it (D3 release ordering). release() is
             # idempotent and never unlinks the lock file.
+            if self._telemetry_ctx_token is not None:
+                tok, self._telemetry_ctx_token = self._telemetry_ctx_token, None
+                try:
+                    _active_flow_telemetry.reset(tok)
+                except ValueError:
+                    pass
             if self._lease is not None:
                 self._lease.release()
                 self._lease = None

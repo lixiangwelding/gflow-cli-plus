@@ -137,6 +137,47 @@ def test_classify_page_risk_detects_auth_challenge_and_rate_limit() -> None:
     assert rl_err.exit_code == 4
 
 
+@pytest.mark.parametrize(
+    ("ip_line", "first_ip", "second_ip"),
+    [
+        ("IP 地址：192.0.2.3 ≠ 198.51.100.9", "192.0.2.3", "198.51.100.9"),
+        ("IP address: 2001:db8::4 ≠ 192.0.2.3", "2001:db8::4", "192.0.2.3"),
+    ],
+)
+def test_google_sorry_ip_mismatch_keeps_challenge_contract_without_raw_details(
+    ip_line: str, first_ip: str, second_ip: str
+) -> None:
+    error = classify_page_risk(
+        "https://www.google.com/sorry/index?continue=private-reply",
+        f"Unusual traffic\n\n{ip_line}\nTime: 2026-12-01T00:00:00Z",
+        http_statuses=[429],
+    )
+    assert isinstance(error, GeminiChallengeDetectedError)
+    assert error.exit_code == 10 and error.hard_halt
+    assert error.risk_reason == "google_sorry_egress_ip_mismatch"
+    payload = json.dumps(error.to_error_dict())
+    assert all(raw not in payload for raw in (first_ip, second_ip, "private-reply"))
+
+
+@pytest.mark.parametrize(
+    ("url", "ip_line"),
+    [
+        ("https://www.google.com/sorry/index", "IP address: 2001:db8::4 ≠ 2001:0DB8:0:0:0:0:0:4"),
+        ("https://www.google.com/sorry/index", "IP address: 999.2.3.4 ≠ 198.51.100.9"),
+        ("https://www.google.com/sorry/index", "IP address: 192.0.2.3 ≠ 192.0.2.3"),
+        ("https://www.google.com.evil.test/sorry/index", "IP address: 192.0.2.3 ≠ 198.51.100.9"),
+        ("https://gemini.google.com/app", "IP address: 192.0.2.3 ≠ 198.51.100.9"),
+        ("http://www.google.com/sorry/index", "IP address: 192.0.2.3 ≠ 198.51.100.9"),
+    ],
+)
+def test_ip_mismatch_reason_requires_official_https_sorry_and_two_distinct_ips(
+    url: str, ip_line: str
+) -> None:
+    error = classify_page_risk(url, f"Unusual traffic\n{ip_line}")
+    assert isinstance(error, GeminiChallengeDetectedError)
+    assert error.risk_reason is None
+
+
 # ---------------------------------------------------------------------------
 # Mocked Playwright end-to-end flows on GeminiWebClient
 # ---------------------------------------------------------------------------
@@ -620,3 +661,28 @@ async def test_valid_cookie_composer_without_signin_returns_authenticated_and_hi
     ok, hint = await detect_gemini_authenticated(page.context, page)
     assert ok is True
     assert hint == "ultra@example.com"
+
+
+@pytest.mark.asyncio
+async def test_focus_composer_and_click_resilient_fallback_under_minimized_raf_throttle() -> None:
+    """Regression (#922): minimized EcoQoS Chrome throttles rAF so Playwright click() times out."""
+    from gflow_cli.gemini.client import _click_locator_resilient, _focus_composer_resilient
+
+    eval_calls: list[str] = []
+
+    class _ThrottledLocator:
+        async def focus(self, *, timeout: int = 0) -> None:
+            raise TimeoutError(f"focus timed out after {timeout}ms")
+
+        async def click(self, *, timeout: int = 0) -> None:
+            raise TimeoutError(f"Locator.click: Timeout {timeout}ms exceeded")
+
+        async def evaluate(self, script: str) -> None:
+            eval_calls.append(script)
+
+    loc = _ThrottledLocator()
+    await _focus_composer_resilient(loc)
+    await _click_locator_resilient(loc)
+    assert any("el.focus()" in s for s in eval_calls)
+    assert any("el.click()" in s for s in eval_calls)
+

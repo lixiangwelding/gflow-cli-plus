@@ -418,7 +418,9 @@ def _outcome(exc: Exception) -> dict[str, Any]:
 
 def _files(tmp: Path) -> list[str]:
     return sorted(
-        f"{p.relative_to(tmp).as_posix()}:{p.stat().st_size}" for p in tmp.rglob("*") if p.is_file()
+        f"{p.relative_to(tmp).as_posix()}:{p.stat().st_size}"
+        for p in tmp.rglob("*")
+        if p.is_file() and "live_telemetry" not in p.parts
     )
 
 

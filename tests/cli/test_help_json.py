@@ -105,6 +105,16 @@ EXPECTED_TREE: dict[str, bool] = {
     "mcp run": False,
     "mcp setup": False,
     "serve": False,
+    "gemini login": False,
+    "gemini status": False,
+    "gemini chat": False,
+    "gemini image": False,
+    "gemini image-batch": False,
+    "gemini task-submit": False,
+    "gemini task-harvest": False,
+    "gemini task-submit-batch": False,
+    "gemini task-harvest-batch": False,
+    "gemini quota": False,
 }
 
 

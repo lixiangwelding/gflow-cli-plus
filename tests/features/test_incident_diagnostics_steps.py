@@ -187,9 +187,9 @@ def _start_generation(state: dict[str, Any], held: dict[str, Any]) -> None:
     state["chrome_launched"] = bool(chrome_launched)
 
 
-@then("it exits with ProfileLockedError code 11 before Chrome launches")
-def _exit_11(state: dict[str, Any]) -> None:
-    assert exit_code_for(state["exc"]) == 11
+@then("it exits with ProfileLockedError code 39 before Chrome launches")
+def _exit_39(state: dict[str, Any]) -> None:
+    assert exit_code_for(state["exc"]) == 39
     assert state["chrome_launched"] is False
 
 

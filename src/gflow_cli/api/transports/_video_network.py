@@ -313,7 +313,9 @@ class FlowNetworkMixin:
             )
             log.warning(event, media_name=media_name, status_responses_seen=seen_count)
             try:
-                await page.bring_to_front()
+                from gflow_cli.resident_cdp import bring_to_front_if_allowed
+
+                await bring_to_front_if_allowed(page)
             except Exception as e:
                 log.debug("ui_automation_video.bring_to_front_failed", error=str(e))
             nudged = True
@@ -344,11 +346,14 @@ class FlowNetworkMixin:
         §5.5). Raises `TransportTimeoutError` (``maybe``/``reconcile``, with the media id)
         only at the hard `timeout_s` deadline: the submit already happened (#1201).
         """
-        deadline = time.monotonic() + timeout_s
+        poll_started = time.monotonic()
+        deadline = poll_started + timeout_s
         last_status: str | None = None
         seen_count = len(captured_status)
-        last_progress = time.monotonic()
+        last_progress = poll_started
         nudged = False
+        from gflow_cli.live_browser_telemetry import emit_active_flow_telemetry  # noqa: PLC0415
+
         while time.monotonic() < deadline:
             terminal, last_status = VideoGenerationMixin._scan_for_terminal_status(
                 captured_status, media_name
@@ -360,6 +365,13 @@ class FlowNetworkMixin:
                     status=terminal.status,
                 )
                 return terminal
+            waited_s = int(max(0.0, time.monotonic() - poll_started))
+            await emit_active_flow_telemetry(
+                state="polling_task",
+                action="video_poll",
+                detail=f"Rendering Flow video ({waited_s}s, status={last_status or 'queued'})",
+                page=page,
+            )
             seen_count, last_progress, nudged = await VideoGenerationMixin._nudge_tab_if_stalled(
                 page, captured_status, seen_count, last_progress, nudged, stall_nudge_s, media_name
             )

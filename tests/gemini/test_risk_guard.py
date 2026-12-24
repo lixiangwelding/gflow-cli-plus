@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -57,10 +58,10 @@ def test_waf_exit_10_quarantine_elevated_and_shared_ip_cascade(tmp_path: Path) -
     assert snap_after["elevated"] is True
     assert snap_after["elevated_remaining_seconds"] <= WAF_ELEVATED_DURATION_S
 
-    # 2nd WAF within 30m -> global_halted (shared_ip_waf_cascade)
-    ledger.record_outcome("acc2", exit_code=10, reason="CHALLENGE_DETECTED", now=t0 + 600.0)
+    # 2nd WAF within 30m on same egress group (egress_a: gemini_ultra + default) -> halted
+    ledger.record_outcome("default", exit_code=10, reason="CHALLENGE_DETECTED", now=t0 + 600.0)
     with pytest.raises(GeminiRiskBlockedError, match="globally halted"):
-        ledger.check_preflight("acc3", kind="chat", now=t0 + 610.0)
+        ledger.check_preflight("gemini_ultra", kind="chat", now=t0 + 610.0)
 
 
 def test_auth_exit_3_sets_manual_quarantine_cleared_by_login(tmp_path: Path) -> None:
@@ -186,9 +187,19 @@ def test_readonly_flow_ledger_cross_guard_blocks_halt_quarantine_and_flock(
     lock_file.write_text("", encoding="utf-8")
 
     holder_code = (
-        "import fcntl, sys\n"
-        "f = open(sys.argv[1], 'r+')\n"
-        "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "import os, sys\n"
+        "if sys.platform == 'win32':\n"
+        "    import msvcrt\n"
+        "    f = open(sys.argv[1], 'r+b')\n"
+        "    if os.fstat(f.fileno()).st_size == 0:\n"
+        "        f.write(b'\\0')\n"
+        "        f.flush()\n"
+        "    f.seek(0)\n"
+        "    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "else:\n"
+        "    import fcntl\n"
+        "    f = open(sys.argv[1], 'r+')\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
         "print('HELD', flush=True)\n"
         "sys.stdin.readline()\n"
     )
@@ -201,7 +212,9 @@ def test_readonly_flow_ledger_cross_guard_blocks_halt_quarantine_and_flock(
     )
     try:
         assert proc.stdout is not None
-        assert proc.stdout.readline().strip() == "HELD"
+        assert proc.stdout.readline().strip() == "HELD", (
+            proc.stderr.read() if proc.stderr else ""
+        )
         snap_lock = inspect_flow_ledger_guard(flow_dir, linked_flow_profile="default", now=t0)
         assert snap_lock.blocked is True
         assert snap_lock.flow_in_flight is True
@@ -226,8 +239,9 @@ def test_readonly_flow_ledger_cross_guard_blocks_halt_quarantine_and_flock(
         assert snap_acc2.blocked is False
     finally:
         if proc.stdin:
-            proc.stdin.write("\n")
-            proc.stdin.flush()
+            with contextlib.suppress(OSError):
+                proc.stdin.write("\n")
+                proc.stdin.flush()
         proc.wait(timeout=10)
 
 
@@ -276,22 +290,22 @@ def test_flow_shared_ip_30m_waf_window_blocks_all_accounts_and_clears_after_1800
     flow_dir.mkdir(parents=True, exist_ok=True)
     t0 = 1_700_000_000.0
 
-    # WAF event recorded on acc2 (different from linked_flow_profile="default")
+    # WAF event recorded on default (egress_a, same IP as gemini_ultra :7897)
     (flow_dir / "state.json").write_text(
         json.dumps(
             {
                 "global_halted": False,
                 "recent_waf_events": [
                     {
-                        "profile": "acc2",
+                        "profile": "default",
                         "ts": t0,
                         "exit_code": 10,
                         "reason": "waf_unusual_activity",
                     }
                 ],
                 "profiles": {
-                    "default": {"last_exit_code": 0, "last_outcome_ts": t0 - 100.0},
-                    "acc2": {
+                    "acc2": {"last_exit_code": 0, "last_outcome_ts": t0 - 100.0},
+                    "default": {
                         "last_exit_code": 10,
                         "last_outcome": "profile_quarantined_waf",
                         "last_outcome_ts": t0,
@@ -304,7 +318,7 @@ def test_flow_shared_ip_30m_waf_window_blocks_all_accounts_and_clears_after_1800
 
     ledger = GeminiRiskLedger(home=tmp_path / "home")
 
-    # Even with linked_flow_profile="default" AND allow_flow_overlap=True, must yield for 30m window
+    # Same egress_a (:7897): even with allow_flow_overlap=True, must yield for 30m window
     with pytest.raises(GeminiRiskBlockedError, match="30m WAF silence window") as exc_info:
         ledger.check_preflight(
             "gemini_ultra",
@@ -338,7 +352,7 @@ def test_flow_shared_ip_30m_waf_window_blocks_all_accounts_and_clears_after_1800
     )
     assert decision.allowed is True
 
-    # Profile-level last_exit_code=10 + last_outcome_ts fallback (without recent_waf_events list)
+    # Profile-level last_exit_code=10 + last_outcome_ts fallback on egress_c (acc2 / acc3 :7899)
     (flow_dir / "state.json").write_text(
         json.dumps(
             {
@@ -357,10 +371,10 @@ def test_flow_shared_ip_30m_waf_window_blocks_all_accounts_and_clears_after_1800
     )
     with pytest.raises(GeminiRiskBlockedError) as exc_fallback:
         ledger.check_preflight(
-            "gemini_ultra",
+            "acc2",
             kind="chat",
             flow_ledger_dir=flow_dir,
-            linked_flow_profile="default",
+            linked_flow_profile="acc2",
             allow_flow_overlap=True,
             now=t0 + 2600.0,
         )
@@ -368,3 +382,170 @@ def test_flow_shared_ip_30m_waf_window_blocks_all_accounts_and_clears_after_1800
     assert fb_doc["risk_reason"] == "flow_shared_ip_waf_window"
     assert fb_doc["hard_halt"] is False
     assert fb_doc["retry_after_seconds"] == pytest.approx(1200.0, abs=1.0)
+
+    # Cross-egress isolation: WAF on egress_b (:7898 ultra2_flow) & egress_c (:7899 acc3)
+    # NEVER blocks egress_a (:7897 gemini_ultra), while still blocking egress_b (:7898)!
+    (flow_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "global_halted": False,
+                "recent_waf_events": [
+                    {
+                        "profile": "ultra2_flow",
+                        "ts": t0 + 2500.0,
+                        "exit_code": 10,
+                        "reason": "waf_egress_b",
+                    }
+                ],
+                "profiles": {
+                    "acc3": {
+                        "last_exit_code": 10,
+                        "last_outcome": "profile_quarantined_waf",
+                        "last_outcome_ts": t0 + 2500.0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    decision_egress_a = ledger.check_preflight(
+        "gemini_ultra",
+        kind="chat",
+        flow_ledger_dir=flow_dir,
+        linked_flow_profile="default",
+        allow_flow_overlap=True,
+        now=t0 + 2600.0,
+    )
+    assert decision_egress_a.allowed is True
+
+    with pytest.raises(GeminiRiskBlockedError, match="30m WAF silence window"):
+        ledger.check_preflight(
+            "ultra2_gemini",
+            kind="chat",
+            flow_ledger_dir=flow_dir,
+            linked_flow_profile="ultra2_flow",
+            allow_flow_overlap=True,
+            now=t0 + 2600.0,
+        )
+
+
+def test_waf_cascade_isolated_by_egress_group_and_auto_expires(tmp_path: Path) -> None:
+    """WAF events on distinct egress groups never cascade, and same-egress cascades expire."""
+    from gflow_cli.gemini.risk_guard import GLOBAL_HALT_TTL_S
+
+    ledger = GeminiRiskLedger(home=tmp_path / "home")
+    t0 = 1_700_000_000.0
+
+    # 1. gemini_ultra (egress_a) + ultra2_gemini (egress_b) within 100s -> NO cascade!
+    ledger.record_outcome("ultra2_gemini", exit_code=10, reason="CHALLENGE_DETECTED", now=t0)
+    ledger.record_outcome(
+        "gemini_ultra", exit_code=10, reason="CHALLENGE_DETECTED", now=t0 + 100.0
+    )
+    snap_a = ledger.get_profile_risk_snapshot("gemini_ultra", now=t0 + 110.0)
+    snap_b = ledger.get_profile_risk_snapshot("ultra2_gemini", now=t0 + 110.0)
+    assert snap_a["egress_group"] == "egress_a"
+    assert snap_b["egress_group"] == "egress_b"
+    assert snap_a["global_halted"] is False
+    assert snap_b["global_halted"] is False
+    # Another egress_a profile is NOT halted because egress_a only had 1 WAF event
+    decision = ledger.check_preflight("default", kind="chat", now=t0 + 170.0)
+    assert decision.allowed is True
+
+    # 2. A 2nd WAF event on egress_a (default) -> egress_a halts with TTL; egress_b/c stay clear
+    ledger.record_outcome("default", exit_code=10, reason="CHALLENGE_DETECTED", now=t0 + 200.0)
+    with pytest.raises(GeminiRiskBlockedError, match="globally halted") as exc_a:
+        ledger.check_preflight("gemini_ultra", kind="chat", now=t0 + 210.0)
+    assert exc_a.value.cooldown_seconds is not None
+    assert exc_a.value.cooldown_seconds > 0.0
+    snap_b2 = ledger.get_profile_risk_snapshot("ultra2_gemini", now=t0 + 210.0)
+    snap_c2 = ledger.get_profile_risk_snapshot("acc2", now=t0 + 210.0)
+    assert snap_b2["global_halted"] is False
+    assert snap_c2["egress_group"] == "egress_c"
+    assert snap_c2["global_halted"] is False
+    # acc3 is on egress_c -> completely unaffected by egress_a cascade
+    assert ledger.check_preflight("acc3", kind="chat", now=t0 + 270.0).allowed is True
+
+    # 3. After GLOBAL_HALT_TTL_S expires, egress_a auto-unlocks with zero manual intervention
+    t_expired = t0 + 200.0 + GLOBAL_HALT_TTL_S + 5.0
+    assert ledger.get_profile_risk_snapshot("default", now=t_expired)["global_halted"] is False
+    decision_after = ledger.check_preflight("default", kind="chat", now=t_expired)
+    assert decision_after.allowed is True
+
+
+def test_legacy_shared_ip_waf_cascade_without_ttl_auto_expires_after_quarantines(
+    tmp_path: Path,
+) -> None:
+    """Legacy state.json global_halted=True without global_halt_until clears once cooled down."""
+    ledger = GeminiRiskLedger(home=tmp_path / "home")
+    t0 = 1_700_000_000.0
+    ledger.state_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "global_halted": True,
+                "global_halt_reason": "shared_ip_waf_cascade",
+                "global_not_before": 0.0,
+                "last_global_dispatch": 0.0,
+                "recent_waf_events": [t0, t0 + 100.0],
+                "profiles": {
+                    "gemini_ultra": {
+                        "quarantined_manual": False,
+                        "quarantined_until": t0 + WAF_QUARANTINE_S,
+                    },
+                    "ultra2_gemini": {
+                        "quarantined_manual": False,
+                        "quarantined_until": t0 + WAF_QUARANTINE_S,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # While quarantines are still active -> still halted
+    assert ledger.get_profile_risk_snapshot("gemini_ultra", now=t0 + 300.0)["global_halted"] is True
+    with pytest.raises(GeminiRiskBlockedError, match="globally halted"):
+        ledger.check_preflight("gemini_ultra", kind="chat", now=t0 + 300.0)
+
+    # Once all quarantines have expired -> auto-clears legacy global_halted!
+    t_cooled = t0 + WAF_QUARANTINE_S + 60.0
+    assert ledger.get_profile_risk_snapshot("gemini_ultra", now=t_cooled)["global_halted"] is False
+    decision = ledger.check_preflight("gemini_ultra", kind="chat", now=t_cooled)
+    assert decision.allowed is True
+
+
+def test_task_concurrency_limit_short_cooldown_and_allows_harvest_preflight(tmp_path: Path) -> None:
+    ledger = GeminiRiskLedger(home=tmp_path / "home")
+    t0 = 1_700_005_000.0
+
+    # Even 4 consecutive task_concurrency_limit hits must NEVER trigger 45-min quarantine!
+    for i in range(4):
+        cd = ledger.record_outcome(
+            "gemini_ultra",
+            exit_code=4,
+            reason="task_concurrency_limit",
+            retry_after=90.0,
+            now=t0 + i * 5.0,
+        )
+        assert cd is not None
+        assert 60.0 <= cd <= 180.0
+
+    snap = ledger.get_profile_risk_snapshot("gemini_ultra", now=t0 + 20.0)
+    assert snap["quarantined"] is False
+
+    # Submit preflight is blocked cleanly during the short cooldown
+    with pytest.raises(GeminiRateLimitError) as exc_info:
+        ledger.check_preflight("gemini_ultra", kind="task", now=t0 + 20.0)
+    assert exc_info.value.exit_code == 4
+    assert exc_info.value.risk_reason == "task_concurrency_limit"
+
+    # Harvest preflight stays ALLOWED so W1/W2 can immediately drain finishing tasks!
+    harv_dec = ledger.check_preflight("gemini_ultra", kind="harvest", now=t0 + 20.0)
+    assert harv_dec.allowed is True
+
+    # A clean exit=0 outcome clears the submit cooldown immediately
+    ledger.record_outcome("gemini_ultra", exit_code=0, now=t0 + 25.0)
+    sub_dec = ledger.check_preflight("gemini_ultra", kind="task", now=t0 + 26.0)
+    assert sub_dec.allowed is True
+

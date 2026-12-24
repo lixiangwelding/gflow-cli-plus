@@ -96,6 +96,7 @@ ROOT_DOC_ALLOWLIST: frozenset[str] = frozenset(
         "CONTRIBUTING.md",
         "DISCLAIMER.md",
         "KNOWN_ISSUES.md",
+        "PATCH_NOTES.md",
         "PLAN.md",
         "README.md",
         "RELEASE.md",

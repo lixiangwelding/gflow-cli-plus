@@ -30,11 +30,19 @@ from gflow_cli.errors import (
     AuthMissingError,
     BrowserSessionClosedError,
     ContentPolicyError,
+    GFlowError,
     NetworkError,
     RateLimitError,
     WafRejectionError,
     WireFormatError,
     classify_content_safety,
+    exit_code_for,
+)
+from gflow_cli.live_browser_telemetry import (
+    LiveBrowserTelemetry,
+    is_window_desktop_visible,
+    resolve_effective_headless,
+    resolve_effective_window_position,
 )
 from gflow_cli.profile_lease import ProfileLease
 from gflow_cli.redaction import redact_sensitive_text
@@ -464,6 +472,15 @@ class FlowSession:
         self._preread_flow_cookies: dict[str, str] = {}
         # projectInitialData per project — see capability_listing.
         self._extend_listing_cache: dict[str, JsonObject] = {}
+        eff_headless = resolve_effective_headless(headless)
+        eff_pos = resolve_effective_window_position(self.settings.browser_window_position)
+        self._live_telemetry = LiveBrowserTelemetry.for_flow_profile_dir(
+            profile_dir,
+            headed=is_window_desktop_visible(headless=eff_headless, window_position=eff_pos),
+            home=self.settings.home,
+        )
+        self._telemetry_active: bool = False
+        self._telemetry_ctx_token: Any = None
 
     # --- incident capture wiring (incident-diagnostics design §6.2) ---------
 
@@ -594,6 +611,14 @@ class FlowSession:
         """Shared failure boundary for client entry points: map a closed
         Playwright target to the typed retryable error, stage the incident
         bundle while the page is alive, and re-raise (design §6.2 step 5)."""
+        exit_code = exit_code_for(e) if isinstance(e, GFlowError) else 1
+        await self._live_telemetry.emit(
+            state="error",
+            action=phase,
+            detail=f"{type(e).__name__}: {e}",
+            page=self._page,
+            last_exit_code=exit_code,
+        )
         # A billed POST's reconcile error names the closed target in its detail; re-wrapping
         # it as the retryable close would invite a re-bill (#1274, CodeRabbit on #1278).
         if _is_target_closed(e) and getattr(e, "next_action", None) != "reconcile":

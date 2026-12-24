@@ -20,7 +20,11 @@ Security notes
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import posixpath
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -86,9 +90,38 @@ def _make_upath(uri: str) -> Path:
 
 
 def _write_local(path: Path, data: bytes) -> None:
-    """Synchronous helper: mkdir + write_bytes for local paths."""
+    """Synchronous atomic helper: mkdir + .tmp + fsync + replace for local paths."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        if len(data) > 0 and tmp_path.stat().st_size != len(data):
+            raise OSError(
+                f"Incomplete write for {path.name}: {tmp_path.stat().st_size} != {len(data)}"
+            )
+        last_err: OSError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except (PermissionError, OSError) as exc:
+                winerr = getattr(exc, "winerror", None)
+                if isinstance(exc, PermissionError) or winerr in (5, 32, 33):
+                    last_err = exc
+                    time.sleep(0.02 * (2**attempt))
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------

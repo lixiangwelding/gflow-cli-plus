@@ -167,6 +167,40 @@ async def _cookie_read(profile: Path, mp: pytest.MonkeyPatch) -> None:
     await cookies._get_chrome_cookies_playwright(profile)  # noqa: SLF001
 
 
+def _clear_gemini_ambient_proxy(mp: pytest.MonkeyPatch) -> None:
+    for var in (
+        "GFLOW_GEMINI_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        mp.delenv(var, raising=False)
+
+
+async def _gemini_client(profile: Path, mp: pytest.MonkeyPatch) -> dict[str, Any]:
+    from gflow_cli.gemini.profiles import build_gemini_launch_kwargs
+
+    _clear_gemini_ambient_proxy(mp)
+    return build_gemini_launch_kwargs(profile, headless=True)
+
+
+async def _gemini_login(profile: Path, mp: pytest.MonkeyPatch) -> dict[str, Any]:
+    from gflow_cli.gemini.profiles import build_gemini_launch_kwargs
+
+    _clear_gemini_ambient_proxy(mp)
+    return build_gemini_launch_kwargs(profile, headless=False, visible_login=True)
+
+
+async def _gemini_status(profile: Path, mp: pytest.MonkeyPatch) -> dict[str, Any]:
+    from gflow_cli.gemini.profiles import build_gemini_launch_kwargs
+
+    _clear_gemini_ambient_proxy(mp)
+    return build_gemini_launch_kwargs(profile, headless=True, visible_login=False)
+
+
 SITES = {
     "api/client.py": _client,
     "api/transports/ui_automation.py": _ui_automation,
@@ -176,6 +210,9 @@ SITES = {
     "auth/verification.py#session": _verify_session,
     "auth/verification.py#migrated": _verify_migrated,
     "auth/cookies.py": _cookie_read,
+    "gemini/client.py": _gemini_client,
+    "gemini/profiles.py#login": _gemini_login,
+    "gemini/profiles.py#status": _gemini_status,
 }
 
 

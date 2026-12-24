@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -69,19 +71,40 @@ def test_profile_lease_blocks_in_process_contention_and_releases(tmp_path: Path)
     assert pid_after is None
 
 
-def test_profile_lease_blocks_cross_process_contention(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shared_egress", [False, True])
+def test_profile_lease_blocks_cross_process_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_egress: bool
+) -> None:
     home = tmp_path / "gflow_home"
-    pdir = gemini_profile_dir("cross_proc", home=home)
+    pdir = gemini_profile_dir("gemini_ultra" if shared_egress else "cross_proc", home=home)
     pdir.mkdir(parents=True, exist_ok=True)
+    competing_profile = pdir
+    if shared_egress:
+        monkeypatch.delenv("GFLOW_EGRESS_BINDINGS_FILE", raising=False)
+        (home / "egress_bindings.json").write_text(
+            json.dumps(
+                {
+                    "gemini_shared_lease_groups": ["egress_a"],
+                    "profiles": {
+                        "ultra3_gemini": {
+                            "egress_group": "egress_a",
+                            "proxy_url": "http://127.0.0.1:7899",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        competing_profile = gemini_profile_dir("ultra3_gemini", home=home)
 
     holder_code = (
-        "import sys, time\n"
+        "import os, sys, time\n"
         "from pathlib import Path\n"
         "from gflow_cli.gemini.profiles import GeminiProfileLease\n"
         "pdir = Path(sys.argv[1])\n"
         "home = Path(sys.argv[2])\n"
         "with GeminiProfileLease(pdir, home=home):\n"
-        "    print('LOCKED', flush=True)\n"
+        "    print(f'LOCKED {os.getpid()}', flush=True)\n"
         "    sys.stdin.readline()\n"
     )
     proc = subprocess.Popen(
@@ -94,20 +117,33 @@ def test_profile_lease_blocks_cross_process_contention(tmp_path: Path) -> None:
     try:
         assert proc.stdout is not None
         ready = proc.stdout.readline().strip()
-        assert ready == "LOCKED", proc.stderr.read() if proc.stderr else ""
+        ready_parts = ready.split()
+        assert len(ready_parts) == 2 and ready_parts[0] == "LOCKED", (
+            proc.stderr.read() if proc.stderr else ready
+        )
+        holder_pid = int(ready_parts[1])
+        if sys.platform != "win32":
+            assert holder_pid == proc.pid
 
         locked, owner_pid, _ = probe_profile_lock(pdir, home=home)
         assert locked is True
-        assert owner_pid == proc.pid
+        assert owner_pid == holder_pid
 
         with pytest.raises(GeminiProfileLockedError):
-            with GeminiProfileLease(pdir, home=home):
+            with GeminiProfileLease(competing_profile, home=home):
+                pass
+        if shared_egress:
+            assert probe_profile_lock(competing_profile, home=home)[0] is False
+            with GeminiProfileLease(gemini_profile_dir("ultra2_gemini", home=home), home=home):
                 pass
     finally:
         if proc.stdin:
-            proc.stdin.write("\n")
-            proc.stdin.flush()
+            with contextlib.suppress(OSError):
+                proc.stdin.write("\n")
+                proc.stdin.flush()
         proc.wait(timeout=10)
+    with GeminiProfileLease(competing_profile, home=home):
+        pass
 
 
 @pytest.mark.asyncio

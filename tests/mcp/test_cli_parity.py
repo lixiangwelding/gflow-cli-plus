@@ -189,6 +189,16 @@ _MCP_EXEMPT: dict[str, str] = {
     "scene create": "scene tooling — not yet ported",
     "scene show": "scene tooling — not yet ported",
     "tools run": "standalone tool run — exercised via the `tools` param on the generate tools",
+    "gemini login": "interactive browser sign-in for Gemini Web — deliberately CLI-only",
+    "gemini status": "Gemini Web profile diagnostics — separate host from Flow MCP, not yet ported",
+    "gemini chat": "Gemini Web automation — separate host from Flow MCP, not yet ported",
+    "gemini image": "Gemini Web automation — separate host from Flow MCP, not yet ported",
+    "gemini image-batch": "Gemini Web batch pipeline — separate host from Flow MCP, not yet ported",
+    "gemini task-submit": "Gemini Ultra Cloud Tasks — separate host from Flow MCP, not yet ported",
+    "gemini task-harvest": "Gemini Ultra Cloud Tasks — separate host from Flow MCP, not yet ported",
+    "gemini task-submit-batch": "Gemini Ultra Cloud Tasks batch — not yet ported to MCP",
+    "gemini task-harvest-batch": "Gemini Ultra Cloud Tasks batch — not yet ported to MCP",
+    "gemini quota": "local Gemini quota/risk telemetry — separate host from Flow MCP",
 }
 
 
@@ -262,6 +272,7 @@ _CLI_ONLY_PARAMS: frozenset[str] = frozenset(
         "prompts_file",  # shell-input plumbing
         "transport",  # operator concern
         "jitter_spec",  # pacing knob for shell loops (#241)
+        "headed_override",  # operator desktop window-visibility override
     }
 )
 

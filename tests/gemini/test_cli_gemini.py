@@ -122,6 +122,9 @@ def test_gemini_help_json_exposes_all_subcommands_with_spends_credits_false() ->
         "gemini image-batch": False,
         "gemini task-submit": False,
         "gemini task-harvest": False,
+        "gemini task-submit-batch": False,
+        "gemini task-harvest-batch": False,
+        "gemini quota": False,
     }
 
 

@@ -318,7 +318,7 @@ class TestCaptureFailure:
         await rec.finalize_all(close_ok=True)
         manifest = json.loads((ref.path / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["error"]["class"] == "ProfileLockedError"
-        assert manifest["error"]["exit_code"] == 11
+        assert manifest["error"]["exit_code"] == 39
 
     async def test_expected_failures_create_no_bundle(self, tmp_path: Path) -> None:
         rec = _recorder(tmp_path)

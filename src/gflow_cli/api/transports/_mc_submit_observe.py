@@ -564,9 +564,27 @@ class SubmitObserveMixin(MentionMixin):
                 maybe = on_started(started)
                 if asyncio.iscoroutine(maybe):
                     await maybe
-            final = await self._await_terminal(
-                terminal, done_no_url, deadline=deadline, workflow_id=first.workflow_id
-            )
+            from gflow_cli.live_browser_telemetry import get_active_flow_telemetry  # noqa: PLC0415
+
+            active_tel = get_active_flow_telemetry()
+            if active_tel is not None:
+                short_id = first.media_id[:8]
+                async with active_tel.heartbeat(
+                    page=page,
+                    state="polling_task",
+                    action="video_poll",
+                    detail_fn=lambda s: f"Rendering Flow video ({int(s)}s, id={short_id}...)",
+                ):
+                    final = await self._await_terminal(
+                        terminal,
+                        done_no_url,
+                        deadline=deadline,
+                        workflow_id=first.workflow_id,
+                    )
+            else:
+                final = await self._await_terminal(
+                    terminal, done_no_url, deadline=deadline, workflow_id=first.workflow_id
+                )
             log.info(
                 "migrated.result",
                 status=final.status,
@@ -942,7 +960,12 @@ async def read_project_listing(page: Page, project_id: str, *, budget_s: float) 
     end = time.monotonic() + budget_s
     tab: Page | None = None
     try:
-        tab = await page.context.new_page()
+        from gflow_cli.resident_cdp import create_silent_background_page
+
+        tab = await create_silent_background_page(
+            page.context,
+            browser=getattr(page.context, "browser", None),
+        )
         tab.on("response", on_response)
         await tab.goto(
             MIGRATED_PROJECT_URL.format(project_id=project_id),

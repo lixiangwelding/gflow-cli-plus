@@ -736,8 +736,10 @@ class TestDisableFeaturesArgs:
                     and getattr(node.func, "attr", "") == "launch_persistent_context"
                 ):
                     continue
-                if rel == "api/client.py" and any(k.arg is None for k in node.keywords):
-                    continue  # **kwargs from _persistent_context_kwargs (tested below)
+                if rel in ("api/client.py", "gemini/client.py", "gemini/profiles.py") and any(
+                    k.arg is None for k in node.keywords
+                ):
+                    continue  # **kwargs from _persistent_context_kwargs / build_gemini_launch_*
                 if not carries_switch(node):
                     offenders.append(f"{rel}:{node.lineno}")
         assert not offenders, f"Chrome launches without the #1140 switch: {offenders}"
@@ -746,15 +748,19 @@ class TestDisableFeaturesArgs:
         from gflow_cli.api.client import FlowApiClient
         from gflow_cli.auth.internal_chromium import login_launch_kwargs
         from gflow_cli.browser_manager import disable_features_args
-        from gflow_cli.config import Settings
+        from gflow_cli.config import BrowserEngine, Settings
+        from gflow_cli.gemini.profiles import build_gemini_launch_kwargs
 
         (switch,) = disable_features_args()
+        (pw_switch,) = disable_features_args(BrowserEngine.PLAYWRIGHT)
         generation = FlowApiClient(profile_dir=tmp_path, settings=Settings())
         for args in (
             generation._persistent_context_kwargs()["args"],  # noqa: SLF001
             login_launch_kwargs(tmp_path, headless=False)["args"],
         ):
             assert [a for a in args if a.startswith("--disable-features")] == [switch]
+        gemini_args = build_gemini_launch_kwargs(tmp_path, headless=False)["args"]
+        assert [a for a in gemini_args if a.startswith("--disable-features")] == [pw_switch]
 
     def test_passive_login_subprocess_disables_the_checker(self) -> None:
         """The bare-subprocess login has no Playwright list to keep, so a lone switch

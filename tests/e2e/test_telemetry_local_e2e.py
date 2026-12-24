@@ -170,6 +170,33 @@ def read_db_rows(home: Path) -> list[tuple[str, str, str, str, int]]:
         ).fetchall()
 
 
+def test_piped_command_leaves_the_first_run_notice_pending(
+    installed_gflow: InstalledGFlow,
+    clean_home: tuple[Path, dict[str, str]],
+) -> None:
+    from gflow_cli.telemetry import NOTICE_TEXT, NOTICE_TEXT_CONSENT
+
+    home, env = clean_home
+    env.pop("PYTHONPATH", None)  # The child must use the wheel, including in a worktree.
+    env.pop("CI", None)
+    result = subprocess.run(
+        [str(installed_gflow.gflow), "data", "list", "projects", "--json"],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    for notice in (NOTICE_TEXT, NOTICE_TEXT_CONSENT):
+        assert notice.splitlines()[0] not in result.stdout + result.stderr
+    assert (home / "telemetry.db").is_file()
+    with sqlite3.connect(home / "telemetry.db") as con:
+        meta = dict(con.execute("SELECT key, value FROM meta"))
+        assert "notice_seen_version" not in meta
+        assert "last_attempt" not in meta
+
+
 def test_commands_add_rows(
     installed_gflow: InstalledGFlow,
     clean_home: tuple[Path, dict[str, str]],

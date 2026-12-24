@@ -22,6 +22,7 @@ from gflow_cli._cli_helpers import (
     _validate_project_id,
     apply_tool_option,
     default_project,
+    headed_option,
     out_file_option,
     output_format_option,
     run_with_handlers,
@@ -155,6 +156,7 @@ def _shared_gen_tail_options(f: Any) -> Any:
     for opt in reversed(
         (
             click.option("--profile", default=None, help="Profile name (overrides default)."),
+            headed_option,
             tool_option,
             _project_option,
             _project_name_option,
@@ -1711,6 +1713,7 @@ def r2v(
     help="Uniform aspect ratio for every link (continuity requirement).",
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
+@headed_option
 @tool_option
 @out_file_option(
     help="Write link i's clip to FILE's stem plus _i (clip.mp4 -> clip_1.mp4, clip_2.mp4)."
@@ -2242,6 +2245,7 @@ async def _extend_session(  # noqa: PLR0913
 @click.option("--yes", is_flag=True, help="Skip the cost confirmation.")
 @click.option("--dry-run", is_flag=True, help="Show the plan and cost, submit nothing.")
 @click.option("--profile", default=None, help="Auth profile to use.")
+@headed_option
 @output_format_option(has_out_file=True)
 def extend(  # noqa: PLR0913
     media_id: str,

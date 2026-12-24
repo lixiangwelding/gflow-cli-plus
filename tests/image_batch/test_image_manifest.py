@@ -254,6 +254,7 @@ def _make_batch_factory(
     *,
     project_id: str = "shared-proj",
     fail_on_idx: int | None = None,
+    failure: ConfigurationError | None = None,
 ) -> type:
     """Build a client factory stub whose transport implements generate_images_batch.
 
@@ -293,7 +294,7 @@ def _make_batch_factory(
                                 prompt_idx=idx,
                                 prompt_hash="deadbeef",
                                 images=(),
-                                error=None,
+                                error=failure,
                             )
                         )
                     else:
@@ -373,6 +374,27 @@ class TestRunManifestImageBatch:
         assert outcomes[0].status == "ok"
         assert outcomes[1].status == "fail"
         assert outcomes[2].status == "ok"
+        assert render_image_batch_summary(outcomes, title="test") == 1
+
+    def test_cli_partial_generation_returns_the_failure_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from click.testing import CliRunner
+
+        from gflow_cli.cli import main
+
+        manifest = tmp_path / "prompts.json"
+        manifest.write_text(json.dumps([{"text": "first"}, {"text": "second"}]), encoding="utf-8")
+        out = tmp_path / "files"
+        factory = _make_batch_factory(fail_on_idx=1, failure=ConfigurationError("invalid row"))
+        monkeypatch.setattr("gflow_cli.image_batch.FlowApiClient", factory)
+        monkeypatch.setattr("gflow_cli.cli_image._make_provider_dir", lambda _: tmp_path)
+        result = CliRunner().invoke(
+            main, ["image", "batch", str(manifest), "--profile", "default", "--out", str(out)]
+        )
+        assert result.exit_code == 11, result.output
+        assert (out / "prompt_0_0.png").is_file()
+        assert not (out / "prompt_1_0.png").exists()
 
     async def test_wrong_transport_raises(self, tmp_path: Path) -> None:
         """A non-UiAutomation transport raises RuntimeError."""

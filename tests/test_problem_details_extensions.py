@@ -43,8 +43,12 @@ def _all_error_classes() -> list[type[GFlowError]]:
         if cls not in seen:
             seen.append(cls)
             stack.extend(cls.__subclasses__())
-    # Shipped classes only: other test modules define throwaway subclasses.
-    return [c for c in seen if c.__module__.startswith("gflow_cli")]
+    # Shipped Flow core classes only (gflow_cli.gemini uses gemini_exit_code_for).
+    return [
+        c
+        for c in seen
+        if c.__module__.startswith("gflow_cli") and not c.__module__.startswith("gflow_cli.gemini")
+    ]
 
 
 def _bare(cls: type[GFlowError], retryable: bool | None) -> GFlowError:

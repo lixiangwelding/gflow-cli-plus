@@ -1212,6 +1212,7 @@ async def _process_ok_row(
     profile_name: str | None,
     profile_dir: Path | None,
     recorder: OperationRecorder | None,
+    continue_on_error: bool,
 ) -> BatchOutcome:
     """Verify attribution, download, and (optionally) record ONE 'ok' row.
 
@@ -1258,7 +1259,17 @@ async def _process_ok_row(
                     flow_project_id=result.project_id,
                     flow_media_ids=started,
                 )
-        raise
+        if not continue_on_error or not isinstance(exc, Exception):
+            raise
+        return BatchOutcome(
+            index=item.index,
+            prompt=item,
+            status="fail",
+            saved_paths=saved,
+            images=list(result.images),
+            error=f"download failed: {type(exc).__name__}: {exc}",
+            exit_code=legacy_exit_code_for(exc) if isinstance(exc, GFlowError) else 1,
+        )
 
     if recorder is not None and profile_name is not None and profile_dir is not None:
         _try_record_images(
@@ -1319,6 +1330,7 @@ async def _download_results(
                     index=item.index,
                     prompt=item,
                     status="fail",
+                    exit_code=legacy_exit_code_for(result.error) if result.error is not None else 1,
                     error=(
                         f"{type(result.error).__name__}: {result.error}"
                         if result.error
@@ -1344,6 +1356,7 @@ async def _download_results(
                 profile_name=profile_name,
                 profile_dir=profile_dir,
                 recorder=recorder,
+                continue_on_error=continue_on_error,
             )
         except MediaAttributionError as exc:
             if not continue_on_error:
@@ -1452,7 +1465,9 @@ async def run_manifest_image_batch(
                 profile_name=profile_name,
                 profile_dir=profile_dir,
                 recorder=recorder,
-                continue_on_error=continue_on_error,
+                # Every returned row was submitted already. Salvage each one before
+                # reporting the original submit failure, even if a local copy fails.
+                continue_on_error=True,
             )
             raise BatchPartialError(
                 detail=exc.detail,

@@ -40,6 +40,10 @@ from gflow_cli.gemini.models import (
     GeminiProfileLockedError,
     GeminiProfileStatus,
 )
+from gflow_cli.live_browser_telemetry import (
+    normalize_telemetry_profile_name,
+    resolve_effective_headless,
+)
 
 if sys.platform == "win32":
     import msvcrt
@@ -199,6 +203,29 @@ def _lock_filename(canonical: Path) -> str:
     return f"{safe_name}-{digest[:16]}.lock"
 
 
+def _shared_egress_lock_path(profile_dir: Path, home: Path) -> Path | None:
+    if not profile_dir.name.startswith(GEMINI_PROFILE_PREFIX):
+        return None
+    from gflow_cli.resident_cdp import DEFAULT_PROFILE_EGRESS_GROUPS, _load_egress_bindings_file
+
+    bindings = _load_egress_bindings_file(env={**os.environ, "GFLOW_CLI_HOME": str(home)})
+    shared_groups = bindings.get("gemini_shared_lease_groups")
+    if not isinstance(shared_groups, list):
+        return None
+    profile = normalize_telemetry_profile_name(profile_dir.name)
+    profile_bindings = bindings.get("profiles")
+    entry = profile_bindings.get(profile) if isinstance(profile_bindings, dict) else None
+    configured_group = entry.get("egress_group") if isinstance(entry, dict) else None
+    group = (configured_group.strip() if isinstance(configured_group, str) else "") or (
+        DEFAULT_PROFILE_EGRESS_GROUPS.get(profile, "egress_a")
+    )
+    if group not in shared_groups:
+        return None
+    if not _PROFILE_NAME_RE.fullmatch(group):
+        raise GeminiConfigError("Unsafe Gemini shared egress group name.")
+    return home / "gemini_egress_locks" / f"{group}.lock"
+
+
 def _lock_nonblocking(fd: int) -> None:
     if sys.platform == "win32":
         os.lseek(fd, 0, os.SEEK_SET)
@@ -229,11 +256,20 @@ def _read_lock_owner_pid(fd: int) -> int | None:
     return None
 
 
+def _unlock_and_close(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            _unlock(fd)
+        finally:
+            os.close(fd)
+
+
 class GeminiProfileLease:
     """Exclusive OS + in-process lock for a single isolated Gemini Chrome profile.
 
     Mirrors :class:`gflow_cli.profile_lease.ProfileLease` while keeping lock files
     under ``<home>/gemini_locks/`` so Flow's live locks are never touched.
+    An opt-in shared egress group serializes Gemini commands across its profiles.
     """
 
     def __init__(
@@ -246,7 +282,14 @@ class GeminiProfileLease:
         self._canonical = _canonicalize(profile_dir)
         self._home = resolve_gemini_home(home)
         self.lock_path = gemini_locks_dir(home=self._home) / _lock_filename(self._canonical)
+        self._egress_lock_path = _shared_egress_lock_path(self._canonical, self._home)
+        self._registry_keys = (
+            (self._canonical, self._egress_lock_path)
+            if self._egress_lock_path
+            else (self._canonical,)
+        )
         self._fd: int | None = None
+        self._egress_fd: int | None = None
         self._metadata: _LeaseMetadata | None = None
         self._wait_seconds = max(0.0, float(wait_seconds))
 
@@ -256,26 +299,34 @@ class GeminiProfileLease:
 
     def _register_same_process(self) -> None:
         with _gemini_registry_guard:
-            existing = _gemini_registry.get(self._canonical)
-            if existing is not None:
-                pid = existing.owner_pid or os.getpid()
-                raise GeminiProfileLockedError(
-                    f"Gemini profile {self._canonical} is already held in this process (pid={pid})."
-                )
-            _gemini_registry[self._canonical] = self
+            for key in self._registry_keys:
+                existing = _gemini_registry.get(key)
+                if existing is not None:
+                    pid = existing.owner_pid or os.getpid()
+                    label = (
+                        f"Gemini profile {key}"
+                        if key == self._canonical
+                        else f"Gemini egress group {key.stem}"
+                    )
+                    raise GeminiProfileLockedError(
+                        f"{label} is already held in this process (pid={pid})."
+                    )
+            for key in self._registry_keys:
+                _gemini_registry[key] = self
 
     def _unregister(self) -> None:
         with _gemini_registry_guard:
-            if _gemini_registry.get(self._canonical) is self:
-                del _gemini_registry[self._canonical]
+            for key in self._registry_keys:
+                if _gemini_registry.get(key) is self:
+                    del _gemini_registry[key]
 
-    def _acquire_kernel_lock(self) -> None:
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.lock_path.is_symlink():
-            raise GeminiConfigError(f"Refusing to follow symlinked lock path: {self.lock_path}")
+    def _lock_file(self, lock_path: Path, label: str) -> tuple[int, _LeaseMetadata]:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if lock_path.is_symlink():
+            raise GeminiConfigError(f"Refusing to follow symlinked lock path: {lock_path}")
 
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(self.lock_path, flags, 0o600)
+        fd = os.open(lock_path, flags, 0o600)
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             if os.fstat(fd).st_size == 0:
@@ -287,7 +338,7 @@ class GeminiProfileLease:
                 owner_pid = _read_lock_owner_pid(fd)
                 owner_info = f" (owner_pid={owner_pid})" if owner_pid is not None else ""
                 raise GeminiProfileLockedError(
-                    f"Gemini profile {self._canonical} is locked by another process{owner_info}."
+                    f"{label} is locked by another process{owner_info}."
                 ) from exc
 
             metadata: _LeaseMetadata = {
@@ -301,11 +352,32 @@ class GeminiProfileLease:
             os.lseek(fd, 1, os.SEEK_SET)
             os.write(fd, payload)
             os.ftruncate(fd, 1 + len(payload))
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
-        self._fd = fd
-        self._metadata = metadata
+        return fd, metadata
+
+    def _acquire_kernel_lock(self) -> None:
+        self._fd, self._metadata = self._lock_file(
+            self.lock_path, f"Gemini profile {self._canonical}"
+        )
+        try:
+            if self._egress_lock_path is not None:
+                self._egress_fd, _ = self._lock_file(
+                    self._egress_lock_path, f"Gemini egress group {self._egress_lock_path.stem}"
+                )
+        except BaseException:
+            self._release_kernel_locks()
+            raise
+
+    def _release_kernel_locks(self) -> None:
+        egress_fd, self._egress_fd = self._egress_fd, None
+        fd, self._fd = self._fd, None
+        self._metadata = None
+        try:
+            _unlock_and_close(egress_fd)
+        finally:
+            _unlock_and_close(fd)
 
     def acquire(self) -> GeminiProfileLease:
         self._register_same_process()
@@ -335,14 +407,10 @@ class GeminiProfileLease:
             self._wait_seconds = prev_wait
 
     def release(self) -> None:
-        if self._fd is not None:
-            fd, self._fd = self._fd, None
-            try:
-                _unlock(fd)
-            finally:
-                os.close(fd)
-        self._metadata = None
-        self._unregister()
+        try:
+            self._release_kernel_locks()
+        finally:
+            self._unregister()
 
     def __enter__(self) -> GeminiProfileLease:
         return self.acquire()
@@ -490,7 +558,7 @@ def build_gemini_launch_kwargs(
     - Respects ``GFLOW_GEMINI_PROXY`` / ``GFLOW_CLI_BROWSER_PROXY`` / ``HTTPS_PROXY`` /
       ``ALL_PROXY``
     """
-    effective_headless = False if visible_login else headless
+    effective_headless = False if visible_login else resolve_effective_headless(headless)
     args: list[str] = [
         "--disable-blink-features=AutomationControlled",
         "--no-first-run",
@@ -502,8 +570,11 @@ def build_gemini_launch_kwargs(
     if visible_login:
         args.append("--window-position=80,60")
     elif not effective_headless:
-        win_pos = os.environ.get("GFLOW_GEMINI_WINDOW_POSITION", "").strip()
-        if win_pos:
+        win_pos = (
+            os.environ.get("GFLOW_GEMINI_WINDOW_POSITION", "").strip()
+            or os.environ.get("GFLOW_WINDOW_POSITION", "").strip()
+        )
+        if win_pos and re.fullmatch(r"-?\d+,-?\d+", win_pos):
             args.append(f"--window-position={win_pos}")
 
     kwargs: dict[str, Any] = {
@@ -624,7 +695,7 @@ async def _has_visible_signin_cta(page: Any) -> bool:
                 return false;
             }"""
         )
-        return bool(found)
+        return found is True
     except Exception:
         return False
 
@@ -803,6 +874,9 @@ async def login_profile(
         )
 
         async with async_playwright() as pw:
+            from gflow_cli.browser_manager import ensure_profile_engine_compatible
+
+            ensure_profile_engine_compatible(profile_dir, launch_kwargs.get("channel"))
             try:
                 context = await pw.chromium.launch_persistent_context(**launch_kwargs)
             except Exception as exc:
@@ -1032,6 +1106,9 @@ async def check_profile_status(
             visible_login=False,
         )
         async with async_playwright() as pw:
+            from gflow_cli.browser_manager import ensure_profile_engine_compatible
+
+            ensure_profile_engine_compatible(profile_dir, launch_kwargs.get("channel"))
             try:
                 context = await pw.chromium.launch_persistent_context(**launch_kwargs)
             except Exception as exc:
@@ -1055,6 +1132,22 @@ async def check_profile_status(
                     if is_auth:
                         logged_in = True
                         live_hint = detected_hint or live_hint
+                        with contextlib.suppress(Exception):
+                            from gflow_cli.gemini.quota_tracker import (
+                                GeminiQuotaTracker,
+                                detect_web_quota_banner,
+                            )
+
+                            vis_txt = str(
+                                await page.evaluate(
+                                    "() => (document.body && document.body.innerText ? "
+                                    "document.body.innerText.slice(0, 4000) : '')"
+                                )
+                                or ""
+                            )
+                            b_info = detect_web_quota_banner(vis_txt)
+                            if b_info is not None:
+                                GeminiQuotaTracker(home=home).record_web_banner(validated, b_info)
                         detail = (
                             "Live Gemini Web session verified (auth cookies + prompt composer "
                             "ready)."

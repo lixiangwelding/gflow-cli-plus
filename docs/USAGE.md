@@ -2687,6 +2687,21 @@ async with FlowApiClient(profile_dir=profile_dir) as client:
 
 `health_check()` returns `True` if the underlying Playwright page is alive and the current URL is on a Google domain. It returns `False` (never raises) on `TargetClosedError` or any other exception.
 
+## Gemini Web & Cloud Tasks (`gflow gemini`)
+
+Drive Gemini Web (`https://gemini.google.com/app`) and Gemini Ultra Cloud Tasks using isolated Chrome profiles, resident CDP attach, and local 5h/7d quota & WAF risk ledgers.
+
+- `gflow gemini login` — open a visible isolated Chrome window to sign in to Gemini Web and persist the profile session.
+- `gflow gemini status` — inspect local profile metadata, lock state, and optional `--live` Gemini session verification.
+- `gflow gemini chat` — send a text/attachment prompt to Gemini Web, optionally extracting structured JSON and saving via `--out-file`.
+- `gflow gemini image` — generate or reference-edit an image via Gemini Web and save full-resolution output via `--out-file`.
+- `gflow gemini image-batch` — run a sequential Gemini Web image batch manifest in one persistent session with anti-risk pacing and resume.
+- `gflow gemini task-submit` — fire-and-forget submission in Gemini Ultra Cloud Tasks mode, returning the persistent `/app/<task_id>` URL.
+- `gflow gemini task-harvest` — poll a submitted Cloud Task URL until completion and harvest JSON/exported artifacts and generated images (supports `--out-file` and `--out-dir`).
+- `gflow gemini task-submit-batch` — submit multiple Gemini Ultra Cloud Tasks concurrently across parallel browser tabs with risk circuit-breaking.
+- `gflow gemini task-harvest-batch` — poll and harvest multiple submitted Cloud Task URLs concurrently across parallel browser tabs.
+- `gflow gemini quota` — inspect or live-probe 5-hour / 7-day Gemini quota utilization, pacing health, and risk-guard status.
+
 ## See also
 
 - [CONFIGURATION](CONFIGURATION.md) — env vars, output paths, defaults

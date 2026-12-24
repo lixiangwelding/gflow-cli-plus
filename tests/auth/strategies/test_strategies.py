@@ -189,7 +189,6 @@ class TestRealChromeStrategy:
         [
             FlowSessionOutcome.GOOGLE_SESSION_ONLY,
             FlowSessionOutcome.NO_SESSION,
-            FlowSessionOutcome.VERIFICATION_ERROR,
             FlowSessionOutcome.COOKIE_STORE_UNREADABLE,  # #796: no KeyError on login
         ],
     )
@@ -263,8 +262,9 @@ class TestRealChromeStrategy:
             ),
         ):
             mock_settings.return_value.home = gflow_home
-            with pytest.raises(AuthMissingError):
-                await strategy.login(profile_dir, headless=False)
+            # Local cookie probe unavailable (e.g. Keychain / App-Bound Encryption):
+            # session is preserved without rolling back the chrome strategy marker.
+            await strategy.login(profile_dir, headless=False)
 
         # The marker the profile already had must survive the transient failure.
         assert marker.exists(), "pre-existing chrome marker must survive a transient failure"
@@ -297,7 +297,7 @@ class TestRealChromeStrategy:
             ),
             patch(
                 "gflow_cli.auth.real_chrome.verify_flow_profile",
-                AsyncMock(return_value=_status(FlowSessionOutcome.VERIFICATION_ERROR)),
+                AsyncMock(return_value=_status(FlowSessionOutcome.NO_SESSION)),
             ),
             capture_logs() as logs,
         ):
@@ -310,7 +310,7 @@ class TestRealChromeStrategy:
         # The outcome separates "the probe endpoint was unreachable" from
         # "genuinely signed out" — the #644 discriminator. It is an enum value,
         # never response content, so it cannot carry a token or cookie.
-        assert rollbacks[0]["outcome"] == FlowSessionOutcome.VERIFICATION_ERROR.value
+        assert rollbacks[0]["outcome"] == FlowSessionOutcome.NO_SESSION.value
 
     @pytest.mark.asyncio
     async def test_real_chrome_no_rollback_event_when_marker_survives(self, tmp_path: Path) -> None:
@@ -334,7 +334,7 @@ class TestRealChromeStrategy:
             ),
             patch(
                 "gflow_cli.auth.real_chrome.verify_flow_profile",
-                AsyncMock(return_value=_status(FlowSessionOutcome.VERIFICATION_ERROR)),
+                AsyncMock(return_value=_status(FlowSessionOutcome.NO_SESSION)),
             ),
             capture_logs() as logs,
         ):

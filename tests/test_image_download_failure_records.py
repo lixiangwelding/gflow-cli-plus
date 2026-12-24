@@ -382,6 +382,42 @@ def test_manifest_batch_download_failure_keeps_the_generation(tmp_path: Path) ->
                     profile_name="default",
                     profile_dir=tmp_path,
                     recorder=recorder,
+                    continue_on_error=False,
                 )
             )
         _assert_one_failed_op_holding(store, ["media-a"])
+
+
+def test_manifest_batch_continues_saving_after_download_failure(tmp_path: Path) -> None:
+    from gflow_cli.api.dto import BatchSubmissionResult
+    from gflow_cli.image_batch import BatchPromptItem, _download_results, render_image_batch_summary
+    from tests.test_batch_outcomes import FakeClient
+
+    client = FakeClient(fail_generate=set(), fail_download={"b"})
+    prompts = (BatchPromptItem(text="first", count=2), BatchPromptItem(text="next", index=1))
+    results = [
+        BatchSubmissionResult("ok", PROJECT, 0, "h0", (_image("media-a"), _image("media-b"))),
+        BatchSubmissionResult("ok", PROJECT, 1, "h1", (_image("media-c"),)),
+    ]
+    with DataStore.open(tmp_path / "manifest.db") as store:
+        outcomes = asyncio.run(
+            _download_results(
+                client=client,
+                prompts=prompts,
+                results=results,
+                output_dir=tmp_path,
+                profile_name="default",
+                profile_dir=tmp_path,
+                recorder=OperationRecorder(DataRepository(store), prompt_mode="store"),
+                continue_on_error=True,
+            )
+        )
+        assert [o.status for o in outcomes] == ["fail", "ok"]
+        assert outcomes[0].saved_paths == [tmp_path / "prompt_0_0.png"]
+        assert [img.media_name for img in outcomes[0].images] == ["media-a", "media-b"]
+        assert outcomes[1].saved_paths == [tmp_path / "prompt_1_0.png"]
+        assert all(path.exists() for outcome in outcomes for path in outcome.saved_paths)
+        assert render_image_batch_summary(outcomes, title="test") == 1
+        assert sorted(o["status"] for o in _ops(store)) == ["failed", "succeeded"]
+        copies = [_asset(store, name)["copies"] for name in ("media-a", "media-b", "media-c")]
+        assert copies == [1, 0, 1]

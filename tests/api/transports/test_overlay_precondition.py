@@ -64,13 +64,13 @@ class TestAgainstCapturedMarkup:
         Zero would mean the cascade falls through to Escape; more than one would mean
         `.first` is a coin flip. The captured dialog carries a single button and no X.
         """
-        await page.goto(_FIXTURE.as_uri())
+        await page.goto(_FIXTURE.as_uri(), wait_until="domcontentloaded")
         assert await page.locator(_CHANGELOG_BUTTON).count() == 1
         assert _CHANGELOG_BUTTON == OVERLAY_CLOSE_BUTTON_SELECTORS[0]
 
     async def test_blocked_page_is_recognised_as_blocking(self, page: Page) -> None:
         """`body{pointer-events:none}` is the signal, and the captured page has it."""
-        await page.goto(_FIXTURE.as_uri())
+        await page.goto(_FIXTURE.as_uri(), wait_until="domcontentloaded")
         t = UiAutomationTransport()
         assert await t._overlay_blocks_page(page) is True  # type: ignore[attr-defined]
 
@@ -80,7 +80,7 @@ class TestAgainstCapturedMarkup:
         The app control must go from covered to hit-testable — the exact transition
         measured live on 2026-08-27.
         """
-        await page.goto(_FIXTURE.as_uri())
+        await page.goto(_FIXTURE.as_uri(), wait_until="domcontentloaded")
         t = UiAutomationTransport()
 
         assert await _body_pointer_events(page) == "none"
@@ -99,7 +99,7 @@ class TestAgainstCapturedMarkup:
         AGENTS.md forbids text-label selectors. Renaming 'Get started' to a
         Portuguese label must change nothing.
         """
-        await page.goto(_FIXTURE.as_uri())
+        await page.goto(_FIXTURE.as_uri(), wait_until="domcontentloaded")
         await page.evaluate(
             "() => { const b = document.querySelector(\"[role='dialog'] button\");"
             " b.firstChild.textContent = 'Comece ja'; }"

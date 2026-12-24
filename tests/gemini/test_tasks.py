@@ -682,8 +682,8 @@ async def test_harvest_task_multi_image_50s_retry_dedup_and_json_artifact(
     assert out_file.is_file()
     assert json.loads(out_file.read_text(encoding="utf-8")) == res.extracted_json
     assert len(res.exported_files) == 1
-    # Verify 50s download timeout (50_000 ms) was used for the image cards
-    assert 50_000 in page.download_timeouts
+    # Verify bounded per-attempt download timeout (capped at 30_000 ms) was used for image cards
+    assert 30_000 in page.download_timeouts
 
 
 @pytest.mark.asyncio
@@ -742,3 +742,133 @@ async def test_tasks_enforce_risk_guard_and_harvest_is_readonly_on_ledger(
     assert res.ok is True
     snap = GeminiRiskLedger(home=home).get_profile_risk_snapshot("gemini_ultra")
     assert snap["burst_count_10m"] == 0
+
+
+@pytest.mark.asyncio
+async def test_harvest_task_yields_running_not_false_incomplete_when_zero_images_cooking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When expected_images>0, ready_imgs==0, done_badge==False, has_done_actions==False,
+    staying static >105s MUST yield `status_label='running', completed=False` (NOT false
+    `completed=True, status_label='incomplete'`), so W1/W2 keep cooking tasks in-flight."""
+    page = _FakeTaskPage(
+        url="https://gemini.google.com/app/cooking999",
+        done_badge=False,
+        streaming=False,
+        all_text="Working on your multi-frame storyboard task...",
+        image_buttons=[],
+    )
+
+    clock = {"t": 1000.0}
+
+    def _fake_monotonic() -> float:
+        return clock["t"]
+
+    async def _step_sleep(s: float) -> None:
+        clock["t"] += max(30.0, float(s))
+
+    monkeypatch.setattr("gflow_cli.gemini.client.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("gflow_cli.gemini.client.asyncio.sleep", _step_sleep)
+
+    client = GeminiWebClient(
+        profile="gemini_ultra",
+        home=tmp_path / "home",
+        debug_dir=tmp_path / "debug",
+        enforce_risk_guard=False,
+    )
+    client._page = page
+    client._context = page.context
+
+    async def _fake_extract_text(_p: Any) -> str:
+        return "Working on your multi-frame storyboard task..."
+
+    monkeypatch.setattr(client, "_extract_task_all_text", _fake_extract_text)
+
+    res = await client.harvest_task(
+        "https://gemini.google.com/app/cooking999",
+        out_dir=tmp_path / "out",
+        download_images=True,
+        extract_json=False,
+        expected_images=4,
+        wait_timeout=600,
+        poll_interval=20.0,
+    )
+    assert res.ok is False
+    assert res.completed is False
+    assert res.status_label == "running"
+    assert res.downloaded_count == 0
+    assert any("yielding as running" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_harvest_task_yields_running_even_with_intro_done_actions_and_fails_fast_on_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#984 §2: Intro text bubble renders copy/like footer (`has_done_actions=True`) before 4 image
+    cards arrive — MUST still yield `status_label='running'` when no refusal text; genuine refusal
+    text MUST still finalize as `completed=True, status_label='incomplete'`."""
+    clock = {"t": 2000.0}
+
+    def _fake_monotonic() -> float:
+        return clock["t"]
+
+    async def _step_sleep(s: float) -> None:
+        clock["t"] += max(30.0, float(s))
+
+    monkeypatch.setattr("gflow_cli.gemini.client.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("gflow_cli.gemini.client.asyncio.sleep", _step_sleep)
+
+    # Case 1: Intro bubble with has_done_actions=True, 0 images, non-refusal -> running!
+    page_intro = _FakeTaskPage(
+        url="https://gemini.google.com/app/intro_cooking",
+        done_badge=False,
+        streaming=False,
+        image_buttons=[],
+    )
+    client = GeminiWebClient(
+        profile="ultra2_gemini",
+        home=tmp_path / "home1",
+        debug_dir=tmp_path / "debug1",
+        enforce_risk_guard=False,
+    )
+    client._page = page_intro
+    client._context = page_intro.context
+
+    async def _always_done_actions(_p: Any, _t: Any) -> bool:
+        return True
+
+    async def _intro_text(_p: Any) -> str:
+        return "Sure, I will generate 4 standalone 3:4 carousel slides for you now."
+
+    monkeypatch.setattr(client, "_has_task_done_actions", _always_done_actions)
+    monkeypatch.setattr(client, "_extract_task_all_text", _intro_text)
+
+    res1 = await client.harvest_task(
+        "https://gemini.google.com/app/intro_cooking",
+        out_dir=tmp_path / "out1",
+        download_images=True,
+        extract_json=False,
+        expected_images=4,
+        wait_timeout=600,
+        poll_interval=20.0,
+    )
+    assert res1.completed is False
+    assert res1.status_label == "running"
+
+    # Case 2: Genuine refusal text -> completed=True, status_label='incomplete'
+    async def _refusal_text(_p: Any) -> str:
+        return "Sorry, I can't generate images matching that request due to content policy."
+
+    monkeypatch.setattr(client, "_extract_task_all_text", _refusal_text)
+    res2 = await client.harvest_task(
+        "https://gemini.google.com/app/intro_cooking",
+        out_dir=tmp_path / "out2",
+        download_images=True,
+        extract_json=False,
+        expected_images=4,
+        wait_timeout=600,
+        poll_interval=20.0,
+    )
+    assert res2.completed is True
+    assert res2.status_label == "incomplete"
+    assert res2.ok is False

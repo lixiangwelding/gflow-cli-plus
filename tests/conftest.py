@@ -176,6 +176,9 @@ def _no_outbound_network(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     # #1229: the credits read tries the profile's cookie jar and flow.google.com first. Off
     # here, so a credits test reaches the page fake it installs; the wire tests turn it on.
     monkeypatch.setenv("GFLOW_CLI_WIRE_READS", "0")
+    # Isolate unit tests from any live resident Chrome listening on loopback CDP ports.
+    monkeypatch.setenv("GFLOW_RESIDENT_CDP_AUTO_PROBE", "0")
+    monkeypatch.setenv("GFLOW_RESIDENT_CDP_VERIFY_BINDING", "0")
 
 
 @pytest.fixture

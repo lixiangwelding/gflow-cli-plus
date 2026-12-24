@@ -71,6 +71,7 @@ from gflow_cli.errors import (
     ConfigurationError,
     FlowAgentUiError,
     FlowHostMigratedError,
+    ReferenceNotFoundError,
     TransportTimeoutError,
     UiSelectorDriftError,
     WireFormatError,
@@ -871,10 +872,26 @@ class AgentOnlyComposer:
     ) -> list[TileMedia]:
         started = False
         peak_pending = 0
+        poll_started = time.monotonic()
+        last_telemetry_ts = 0.0
+        from gflow_cli.live_browser_telemetry import emit_active_flow_telemetry  # noqa: PLC0415
+
         while True:
             if await self._gate_turn(page, run):
                 continue
             state = await page.evaluate(_VIDEO_JS)
+            now_m = time.monotonic()
+            if (now_m - last_telemetry_ts) >= 6.0:
+                last_telemetry_ts = now_m
+                waited_s = int(max(0.0, now_m - poll_started))
+                await emit_active_flow_telemetry(
+                    state="polling_task",
+                    action="video_poll",
+                    detail=(
+                        f"Rendering Flow agent video ({waited_s}s, pending={state['pending']})"
+                    ),
+                    page=page,
+                )
             named = [u for u in _video_uuids(state) if u not in baseline]
             peak_pending = max(peak_pending, state["pending"])
             run.saw_pending = run.saw_pending or bool(state["pending"])
@@ -1222,7 +1239,7 @@ async def _try_search_and_click_tag(
 
 
 async def _select_uploaded_tile(page: Page, tag: str, tagged_name: str) -> bool:
-    """Select the freshly uploaded tile by ``tag``, falling back to the first image option."""
+    """Select the freshly uploaded tile strictly by ``tag``; never fall back to historical tiles."""
     search_inp = page.locator(
         "flow-add-menu-popover-content input[type='text'], "
         "input[placeholder*='搜索'], input[placeholder*='Search']"
@@ -1232,15 +1249,17 @@ async def _select_uploaded_tile(page: Page, tag: str, tagged_name: str) -> bool:
             return True
         await asyncio.sleep(1.8)
 
-    log.warning("migrated.agent_only.tag_tile_fallback_first_image", tag=tag)
-    first_img = page.locator("button.asset-item[role='option'], [role='option']").first
-    if await first_img.count() and await first_img.is_visible():
-        try:
-            await first_img.click(timeout=2500)
-            await asyncio.sleep(0.6)
-        except PlaywrightError:
-            pass
-    return False
+    try:
+        await page.keyboard.press("Escape")
+    except PlaywrightError:
+        pass
+    raise ReferenceNotFoundError(
+        detail=(
+            f"agent-only composer: uploaded frame '{tagged_name}' (tag={tag}) did not appear "
+            "in the asset picker after 4 attempts; refusing to select a historical tile"
+        ),
+        charged="no",
+    )
 
 
 async def _confirm_prompt_attachment(page: Page) -> None:
@@ -1389,22 +1408,38 @@ async def download_video(page: Page, src: str, uuid: str, save: ClipSaver) -> Pa
         import base64 as _b64
 
         log.info("migrated.agent_only.download_in_page_fetch_fallback")
-        b64_data = await page.evaluate(
+        fetch_res = await page.evaluate(
             """async (u) => {
-                const r = await fetch(u);
-                if (!r.ok) throw new Error('HTTP ' + r.status);
-                const buf = await r.arrayBuffer();
-                const bytes = new Uint8Array(buf);
-                let bin = '';
-                const chunk = 0x8000;
-                for (let i = 0; i < bytes.length; i += chunk) {
-                    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                const ctl = new AbortController();
+                const timer = setTimeout(() => ctl.abort(), 60000);
+                try {
+                    const r = await fetch(u, { signal: ctl.signal });
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    const buf = await r.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return { url: String(r.url || u), b64: btoa(bin) };
+                } finally {
+                    clearTimeout(timer);
                 }
-                return btoa(bin);
             }""",
             src,
         )
-        body = _b64.b64decode(b64_data)
+        final_fetch_url = str((fetch_res or {}).get("url") or src)
+        final_host = urlsplit(final_fetch_url).hostname or ""
+        on_video_cdn = final_host == _VIDEO_REDIRECT_HOST or final_host.endswith(
+            f".{_VIDEO_REDIRECT_HOST}"
+        )
+        if not (on_video_cdn or _is_allowed_download_host(final_fetch_url)):
+            raise WireFormatError(
+                detail=f"agent-only composer: clip download was redirected to {final_host!r}",
+                route=_VIDEO_ROUTE,
+            )
+        body = _b64.b64decode(str((fetch_res or {}).get("b64") or ""))
     if body[4:8] != b"ftyp":
         raise WireFormatError(
             detail=(

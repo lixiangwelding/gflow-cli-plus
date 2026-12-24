@@ -50,7 +50,7 @@ from gflow_cli.paths import adjust_key_extension, looks_like_video
 from gflow_cli.storage import AnyPath, storage_path, write_asset_async
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
     from pathlib import Path
 
     from _typeshed import DataclassInstance
@@ -370,6 +370,12 @@ class GenerationSurface(WorkspaceSurface):
             await asyncio.sleep(initial_delay_s)
 
         while True:
+            await self._live_telemetry.emit(
+                state="polling_task",
+                action="video_extend_poll",
+                detail=f"Polling Flow video status ({media_id[:8]}...)",
+                page=self._page,
+            )
             resp = await self._post_json(
                 routes.CHECK_VIDEO_STATUS,
                 {"media": [{"name": media_id, "projectId": project_id}]},
@@ -661,19 +667,35 @@ class GenerationSurface(WorkspaceSurface):
 
         """
         try:
+            self._telemetry_active = True
+            await self._live_telemetry.emit(
+                state="running",
+                action="flow_image",
+                detail="Generating Flow image",
+                page=self._page,
+            )
             resolved_project_id: str
             if project_id is None:
                 project = await self.create_project()
                 resolved_project_id = project.project_id
             else:
                 resolved_project_id = project_id
-            return await self._drive_image_generation(
+            img = await self._drive_image_generation(
                 project_id=resolved_project_id,
                 req=req,
                 recaptcha_action=recaptcha_action,
                 on_checkpoint=on_checkpoint,
                 name_resolver=name_resolver,
             )
+            await self._live_telemetry.emit(
+                state="running",
+                action="flow_image",
+                detail="Flow image generated",
+                page=self._page,
+                last_exit_code=0,
+                force_screenshot=True,
+            )
+            return img
         except Exception as e:
             await self._raise_with_incident(e, phase="image_generation")
 
@@ -706,6 +728,13 @@ class GenerationSurface(WorkspaceSurface):
             raise ValueError(msg)
 
         try:
+            self._telemetry_active = True
+            await self._live_telemetry.emit(
+                state="running",
+                action="flow_image_batch",
+                detail=f"Generating Flow image batch (x{count})",
+                page=self._page,
+            )
             resolved_project_id: str
             if project_id is None:
                 project = await self.create_project()
@@ -714,13 +743,22 @@ class GenerationSurface(WorkspaceSurface):
                 resolved_project_id = project_id
 
             req_with_count: GenerateImageRequest = _dc_replace(req, count=count)
-            return await self._drive_images_generation(
+            images = await self._drive_images_generation(
                 project_id=resolved_project_id,
                 req=req_with_count,
                 recaptcha_action=recaptcha_action,
                 on_checkpoint=on_checkpoint,
                 name_resolver=name_resolver,
             )
+            await self._live_telemetry.emit(
+                state="running",
+                action="flow_image_batch",
+                detail=f"Flow image batch completed ({len(images)} image(s))",
+                page=self._page,
+                last_exit_code=0,
+                force_screenshot=True,
+            )
+            return images
         except Exception as e:
             await self._raise_with_incident(e, phase="image_batch")
 
@@ -776,22 +814,41 @@ class GenerationSurface(WorkspaceSurface):
             except Exception as e:
                 await self._raise_with_incident(e, phase="video_generation")
 
-        wrapped_on_started = on_started
-        if on_checkpoint is not None:
-            observer: GenerationCheckpointObserver = on_checkpoint
-            observer(GenerationCheckpoint(phase="submit_attempted"))
+        vid_action = f"video_{req.mode.value.lower()}"
+        model_label = req.model.value if req.model is not None else "default"
+        self._telemetry_active = True
+        await self._live_telemetry.emit(
+            state="running",
+            action=vid_action,
+            detail=f"Submitting Flow {req.mode.value} video ({model_label})",
+            page=self._page,
+        )
 
-            def _relay(started: VideoStarted) -> Awaitable[None] | None:
-                observer(
+        async def _telemetry_on_started(started: VideoStarted) -> None:
+            if on_checkpoint is not None:
+                on_checkpoint(
                     GenerationCheckpoint(
                         phase="remote_started",
                         operation_id=started.flow_operation_id,
                         media_ids=(started.media_id,),
                     ),
                 )
-                return on_started(started) if on_started is not None else None
+            await self._live_telemetry.emit(
+                state="polling_task",
+                action=vid_action,
+                detail=f"Rendering Flow video (media {started.media_id[:8]}...)",
+                page=self._page,
+                force_screenshot=True,
+            )
+            if on_started is not None:
+                maybe = on_started(started)
+                if asyncio.iscoroutine(maybe):
+                    await maybe
 
-            wrapped_on_started = _relay
+        if on_checkpoint is not None:
+            on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
+
+        wrapped_on_started: VideoStartedCallback = _telemetry_on_started
 
         try:
             # Kwarg passed only when set — same #546 compat rule as
@@ -799,7 +856,7 @@ class GenerationSurface(WorkspaceSurface):
             resolver_kw: dict[str, Any] = (
                 {} if name_resolver is None else {"name_resolver": name_resolver}
             )
-            return await self.transport.generate_video(
+            video_res = await self.transport.generate_video(
                 request=req,
                 project_id=project_id,
                 out_dir=out_dir,
@@ -808,6 +865,15 @@ class GenerationSurface(WorkspaceSurface):
                 on_started=wrapped_on_started,
                 **resolver_kw,
             )
+            await self._live_telemetry.emit(
+                state="downloading" if download else "running",
+                action=vid_action,
+                detail="Flow video completed & downloaded" if download else "Flow video completed",
+                page=self._page,
+                last_exit_code=0,
+                force_screenshot=True,
+            )
+            return video_res
 
         except Exception as e:
             await self._raise_with_incident(e, phase="video_generation")

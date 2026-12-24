@@ -46,8 +46,12 @@ from gflow_cli.api.transports._mc_common import (
 from gflow_cli.api.transports._mc_settings_pane import SettingsPaneMixin
 from gflow_cli.api.transports.batchexecute import rpc_errors
 from gflow_cli.errors import (
+    FlowConsentRequiredError,
     MediaUploadRejectedError,
+    NetworkError,
+    RateLimitError,
     ReferenceNotFoundError,
+    TransportTimeoutError,
     UiSelectorDriftError,
 )
 
@@ -225,13 +229,14 @@ class UploadFrameMixin(SettingsPaneMixin):
                     # #752 lesson, one surface over.
                     opened = False
                 if opened and not sent:
-                    raise MediaUploadRejectedError(
+                    raise FlowConsentRequiredError(
                         detail=(
                             f"migrated host: a dialog opened after the file was chosen and no "
                             f"{UPLOAD_RPC} request left the page — most likely Flow's one-time "
                             f"upload-terms confirmation (host=migrated)"
                         ),
                         route=route,
+                        charged="no",
                         remediation_hint=(
                             "Open the project on flow.google.com, upload any image by hand, "
                             "and accept the one-time 'rights to use this image' dialog. gflow "
@@ -249,12 +254,13 @@ class UploadFrameMixin(SettingsPaneMixin):
                     if sent
                     else "no upload request ever left the page"
                 )
-                raise MediaUploadRejectedError(
+                raise TransportTimeoutError(
                     detail=(
                         f"migrated host: no {UPLOAD_RPC} reply within {FRAME_UPLOAD_S:.0f}s "
                         f"of choosing the file — {went_out}"
                     ),
                     route=route,
+                    charged="no",
                     remediation_hint=(
                         "If the request left the page, Flow accepted the upload and did not "
                         "answer in time — an intermittent fault on this host (#719), not "
@@ -265,6 +271,19 @@ class UploadFrameMixin(SettingsPaneMixin):
                     ),
                 ) from None
             if status != 200:
+                if status == 429:
+                    raise RateLimitError(
+                        detail=f"migrated host: the upload rpc {UPLOAD_RPC} answered HTTP {status}",
+                        status=status,
+                        route=route,
+                    )
+                if status >= 500:
+                    raise NetworkError(
+                        detail=f"migrated host: the upload rpc {UPLOAD_RPC} answered HTTP {status}",
+                        status=status,
+                        route=route,
+                        charged="no",
+                    )
                 raise MediaUploadRejectedError(
                     detail=f"migrated host: the upload rpc {UPLOAD_RPC} answered HTTP {status}",
                     status=status,

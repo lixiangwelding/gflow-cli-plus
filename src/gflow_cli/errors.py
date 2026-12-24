@@ -40,6 +40,7 @@ __all__ = [
     "FlowAppError",
     "FlowAccessUnavailableError",
     "FlowAccountChooserError",
+    "FlowConsentRequiredError",
     "FlowHostMigratedError",
     "FrameExtractionError",
     "GFlowError",
@@ -54,6 +55,7 @@ __all__ = [
     "OwnerEvidence",
     "ProblemDetails",
     "ProfileAccessError",
+    "ProfileLockedError",
     "QueueSchemaError",
     "RateLimitError",
     "RecaptchaError",
@@ -1135,6 +1137,25 @@ class FlowAccountChooserError(GFlowError):
     )
 
 
+class FlowConsentRequiredError(GFlowError):
+    """Raised when Flow holds an upload behind its one-time upload-terms consent dialog.
+
+    **Not retryable** (exit code 38, shared with :class:`FlowAccountChooserError` for
+    one-time interactive account/consent gates; branch on ``type`` URI). Accepting the
+    rights confirmation is an account-owner affirmation, never an input-file corruption
+    (:class:`MediaUploadRejectedError`, exit 27).
+    """
+
+    problem_type = "https://gflow-cli.dev/errors/flow-consent-required"
+    charged = "no"
+    next_action = "reauth"
+    title = "One-time upload consent required"
+    _default_remediation = (
+        "Open the project on flow.google.com, upload any image by hand, and accept the "
+        "one-time 'rights to use this image' dialog. Nothing was spent; re-run when done."
+    )
+
+
 class RecaptchaError(GFlowError):
     """A reCAPTCHA Enterprise token could not be minted, so no request was sent (#915).
 
@@ -1770,11 +1791,16 @@ EXIT_CODE_MAP: dict[type[GFlowError], int] = {
     # Direct GFlowError subclass; exit 38 distinguishes account chooser stall
     # from generic errors (1) without parsing stderr.
     FlowAccountChooserError: 38,
+    FlowConsentRequiredError: 38,
     # FlowAccessUnavailableError: Flow rendered its unavailable screen — this
     # account has no Flow entitlement. Exit 39 rather than 3/8 (auth) because a
     # re-login cannot fix it, and rather than 23 because nothing drifted: the
     # app loaded and routed to a component built for exactly this state.
     FlowAccessUnavailableError: 39,
+    # ProfileLockedError BEFORE ConfigurationError (its parent) so contention
+    # resolves to dedicated exit code 39 (transient lease wait) instead of 11
+    # (permanent configuration error).
+    ProfileLockedError: 39,
     # UiModeUnavailableError (issue #299): a command's required arm (--ui-mode /
     # inferred) couldn't be reached after a best-effort switch. Direct GFlowError
     # subclass — retryable policy abort, distinct from FlowAgentUiError (25).

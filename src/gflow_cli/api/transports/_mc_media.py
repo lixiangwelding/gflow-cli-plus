@@ -78,10 +78,12 @@ class MediaMixin:
             body = await resp.body()
             if body[4:8] == b"ftyp":
                 if record.size_bytes and len(body) != record.size_bytes:
-                    log.warning(
-                        "migrated.download_size_mismatch",
-                        expected=record.size_bytes,
-                        actual=len(body),
+                    raise WireFormatError(
+                        detail=(
+                            f"migrated host: truncated MP4 download "
+                            f"({len(body)} != {record.size_bytes} B)"
+                        ),
+                        route="flow-content.google",
                     )
                 return body
             seen.append(

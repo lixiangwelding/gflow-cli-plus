@@ -222,12 +222,38 @@ class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
                 window_position_args,
             )
             from gflow_cli.config import get_settings
+            from gflow_cli.live_browser_telemetry import (
+                LiveBrowserTelemetry,
+                _active_flow_telemetry,
+                get_active_flow_telemetry,
+                is_window_desktop_visible,
+                resolve_effective_headless,
+                resolve_effective_window_position,
+            )
 
             # Own the profile BEFORE Chrome launches (D3). Contention raises
             # ProfileLockedError here; the except below tears the driver back
             # down. aacquire so a #478 opt-in wait polls with asyncio.sleep
             # instead of blocking the event loop.
             self._lease = await ProfileLease(profile_dir).aacquire()
+            settings = get_settings()
+            eff_headless = resolve_effective_headless(False)
+            eff_pos = resolve_effective_window_position(settings.browser_window_position)
+            self._standalone_telemetry = LiveBrowserTelemetry.for_flow_profile_dir(
+                profile_dir,
+                headed=is_window_desktop_visible(headless=eff_headless, window_position=eff_pos),
+                home=settings.home,
+            )
+            if get_active_flow_telemetry() is None:
+                self._standalone_telemetry_token = _active_flow_telemetry.set(
+                    self._standalone_telemetry
+                )
+            await self._standalone_telemetry.emit(
+                state="launching",
+                action="ui_automation_setup",
+                detail="Launching Flow UI automation Chrome context",
+                reset_timer=True,
+            )
             locale_env = os.getenv("GFLOW_CLI_LOCALE", "en-US")
             channel = channel_for_profile(profile_dir)
             # #477: refuse a bundled-Chromium open of a profile last written by
@@ -235,7 +261,7 @@ class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
             ensure_profile_engine_compatible(profile_dir, channel)
             ctx = await pw.chromium.launch_persistent_context(
                 str(profile_dir),
-                headless=False,
+                headless=eff_headless,
                 viewport=cast("ViewportSize", _VIEWPORT),
                 locale=locale_env,
                 channel=channel,
@@ -243,10 +269,10 @@ class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
                     "--disable-blink-features=AutomationControlled",
                     "--password-store=basic",
                     "--disable-dev-shm-usage",
-                    *window_position_args(get_settings().browser_window_position),
+                    *window_position_args(eff_pos),
                     *disable_features_args(),
                 ],
-                **browser_proxy_kwargs(get_settings().browser_proxy),
+                **browser_proxy_kwargs(settings.browser_proxy),
             )
             # Hide the automation flag so reCAPTCHA Enterprise doesn't score
             # the session as a bot — navigator.webdriver=true causes low-score
@@ -262,6 +288,13 @@ class UiAutomationTransport(VideoGenerationMixin, ImageGenerationMixin):
                 await page.goto(FLOW_URL, wait_until="networkidle", timeout=45_000)
             except Exception as e:
                 log.warning("ui_automation.flow_initial_goto_failed", error=str(e))
+            await self._standalone_telemetry.emit(
+                state="running",
+                action="ui_automation_ready",
+                detail="Flow UI automation page ready",
+                page=page,
+                force_screenshot=True,
+            )
             self._owns_playwright = True
             self._setup_done = True
             log.info(

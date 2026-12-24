@@ -641,6 +641,343 @@ class GeminiTaskHarvestResult:
         return asdict(self)
 
 
+def _empty_submit_batch_outcomes() -> list[GeminiTaskSubmitBatchItemOutcome]:
+    return []
+
+
+def _empty_harvest_batch_outcomes() -> list[GeminiTaskHarvestBatchItemOutcome]:
+    return []
+
+
+def _extract_string_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for entry in cast("list[Any] | tuple[Any, ...]", raw):
+            s = str(entry).strip()
+            if s:
+                out.append(s)
+        return out
+    return []
+
+
+def _opt_clean_str(val: Any) -> str | None:
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned or None
+    return None
+
+
+@dataclass(slots=True)
+class GeminiTaskSubmitBatchItem:
+    """Single item in a ``submit_tasks_concurrent`` manifest."""
+
+    id: str
+    prompt: str
+    attachments: list[str] = field(default_factory=_empty_str_list)
+    model: str | None = None
+    title: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, index: int = 0) -> GeminiTaskSubmitBatchItem:
+        raw_id = str(data.get("id") or f"task_{index + 1:02d}").strip()
+        prompt = str(data.get("prompt") or "").strip()
+        prompt_file = _opt_clean_str(data.get("prompt_file"))
+        if not prompt and prompt_file:
+            p_path = Path(prompt_file).expanduser()
+            if not p_path.is_file():
+                raise GeminiConfigError(
+                    f"Task submit item {raw_id!r} prompt_file not found: {prompt_file}"
+                )
+            try:
+                prompt = p_path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise GeminiConfigError(
+                    f"Task submit item {raw_id!r} cannot read prompt_file {prompt_file}: {exc}"
+                ) from exc
+        if not prompt:
+            raise GeminiConfigError(
+                f"Task submit item {raw_id!r} requires a non-empty 'prompt' or 'prompt_file'."
+            )
+
+        raw_att = data.get("attachments")
+        if raw_att is None:
+            raw_att = data.get("files")
+        if raw_att is None:
+            raw_att = data.get("ref_paths")
+        if raw_att is None:
+            raw_att = data.get("refs")
+        if raw_att is None:
+            raw_att = data.get("ref")
+
+        return cls(
+            id=raw_id,
+            prompt=prompt,
+            attachments=_extract_string_list(raw_att),
+            model=_opt_clean_str(data.get("model")),
+            title=_opt_clean_str(data.get("title")),
+        )
+
+
+@dataclass(slots=True)
+class GeminiTaskSubmitBatchItemOutcome:
+    """Per-item outcome recorded in ``GeminiTaskSubmitBatchResult``."""
+
+    id: str
+    tab_index: int
+    ok: bool
+    status: str  # "submitted" | "failed" | "deferred"
+    chat_url: str | None = None
+    task_url: str | None = None
+    attachments: list[str] = field(default_factory=_empty_str_list)
+    elapsed_seconds: float = 0.0
+    error_code: str | None = None
+    exit_code: int = 0
+    detail: str | None = None
+    risk_reason: str | None = None
+    warnings: list[str] = field(default_factory=_empty_str_list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class GeminiTaskSubmitBatchResult:
+    """Structured result from ``submit_tasks_concurrent(...)``."""
+
+    ok: bool
+    partial: bool
+    profile: str
+    concurrency: int
+    total: int
+    submitted_count: int = 0
+    failed_count: int = 0
+    deferred_count: int = 0
+    items: list[GeminiTaskSubmitBatchItemOutcome] = field(
+        default_factory=_empty_submit_batch_outcomes
+    )
+    stop_error_code: str | None = None
+    stop_exit_code: int | None = None
+    stop_detail: str | None = None
+    stop_risk_reason: str | None = None
+    hard_halt: bool = False
+    retry_after_seconds: float | None = None
+    elapsed_seconds: float = 0.0
+    warnings: list[str] = field(default_factory=_empty_str_list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def load_task_submit_batch_manifest(manifest_path: Path | str) -> list[GeminiTaskSubmitBatchItem]:
+    """Load and validate a task-submit-batch JSON manifest (list or ``{\"items\": [...]}``)."""
+    path = Path(manifest_path).expanduser()
+    if not path.is_file():
+        raise GeminiConfigError(f"Task submit batch manifest not found: {manifest_path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GeminiConfigError(
+            f"Failed to parse task submit batch manifest {path}: {exc}"
+        ) from exc
+
+    entries: list[Any]
+    if isinstance(raw, list):
+        entries = cast("list[Any]", raw)
+    elif isinstance(raw, dict) and isinstance(cast("dict[str, Any]", raw).get("items"), list):
+        entries = cast("list[Any]", cast("dict[str, Any]", raw)["items"])
+    else:
+        raise GeminiConfigError(
+            f"Task submit batch manifest {path} must be a JSON list or object with 'items' list."
+        )
+
+    items: list[GeminiTaskSubmitBatchItem] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise GeminiConfigError(f"Manifest item at index {idx} must be a JSON object.")
+        items.append(
+            GeminiTaskSubmitBatchItem.from_dict(cast("Mapping[str, Any]", entry), index=idx)
+        )
+    if not items:
+        raise GeminiConfigError(f"Task submit batch manifest {path} contains zero items.")
+    return items
+
+
+@dataclass(slots=True)
+class GeminiTaskHarvestBatchItem:
+    """Single item in a ``harvest_tasks_concurrent`` manifest."""
+
+    id: str
+    url: str
+    out_dir: str | None = None
+    out_file: str | None = None
+    out_names: list[str] = field(default_factory=_empty_str_list)
+    download_images: bool = True
+    extract_json: bool = True
+    expected_images: int | None = None
+    min_image_dim: int = 512
+    strip_watermark: bool = False
+    aspect: str | None = None
+    wait_timeout: int | None = None
+    poll_interval: float | None = None
+    download_timeout: int | None = None
+    title: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, index: int = 0) -> GeminiTaskHarvestBatchItem:
+        raw_id = str(data.get("id") or f"harvest_{index + 1:02d}").strip()
+        url = (
+            _opt_clean_str(data.get("url"))
+            or _opt_clean_str(data.get("task_url"))
+            or _opt_clean_str(data.get("chat_url"))
+            or ""
+        )
+        if not url:
+            raise GeminiConfigError(
+                f"Task harvest item {raw_id!r} requires 'url', 'task_url', or 'chat_url'."
+            )
+
+        def _opt_int(val: Any) -> int | None:
+            if val is None or isinstance(val, bool):
+                return None
+            return int(val)
+
+        def _opt_float(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            return float(val)
+
+        exp_imgs = _opt_int(data.get("expected_images"))
+        if exp_imgs is not None and exp_imgs < 0:
+            raise GeminiConfigError(f"Task harvest item {raw_id!r} expected_images must be >= 0.")
+
+        dl_imgs = data.get("download_images")
+        ext_json = data.get("extract_json")
+        min_dim = _opt_int(data.get("min_image_dim"))
+        sw_raw = data.get("strip_watermark")
+
+        return cls(
+            id=raw_id,
+            url=url,
+            out_dir=_opt_clean_str(data.get("out_dir")),
+            out_file=_opt_clean_str(data.get("out_file")),
+            out_names=_extract_string_list(data.get("out_names")),
+            download_images=True if dl_imgs is None else bool(dl_imgs),
+            extract_json=True if ext_json is None else bool(ext_json),
+            expected_images=exp_imgs,
+            min_image_dim=max(64, min_dim) if min_dim is not None else 512,
+            strip_watermark=bool(sw_raw) if isinstance(sw_raw, bool) else False,
+            aspect=_opt_clean_str(data.get("aspect")),
+            wait_timeout=_opt_int(data.get("wait_timeout")),
+            poll_interval=_opt_float(data.get("poll_interval")),
+            download_timeout=_opt_int(data.get("download_timeout")),
+            title=_opt_clean_str(data.get("title")),
+        )
+
+
+@dataclass(slots=True)
+class GeminiTaskHarvestBatchItemOutcome:
+    """Per-item outcome recorded in ``GeminiTaskHarvestBatchResult``."""
+
+    id: str
+    tab_index: int
+    ok: bool
+    completed: bool
+    status_label: str  # "completed" | "running" | "incomplete" | "timed_out" | "failed"
+    chat_url: str
+    task_url: str
+    text: str = ""
+    extracted_json: Any | None = None
+    exported_files: list[str] = field(default_factory=_empty_str_list)
+    images: list[GeminiImageMetadata] = field(default_factory=_empty_image_metadata_list)
+    downloaded_count: int = 0
+    expected_images: int | None = None
+    missing_image_indices: list[int] = field(default_factory=_empty_int_list)
+    out_file: str | None = None
+    elapsed_seconds: float = 0.0
+    error_code: str | None = None
+    exit_code: int = 0
+    detail: str | None = None
+    risk_reason: str | None = None
+    warnings: list[str] = field(default_factory=_empty_str_list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class GeminiTaskHarvestBatchResult:
+    """Structured result from ``harvest_tasks_concurrent(...)``."""
+
+    ok: bool
+    partial: bool
+    profile: str
+    concurrency: int
+    total: int
+    completed_count: int = 0
+    running_count: int = 0
+    incomplete_count: int = 0
+    failed_count: int = 0
+    items: list[GeminiTaskHarvestBatchItemOutcome] = field(
+        default_factory=_empty_harvest_batch_outcomes
+    )
+    stop_error_code: str | None = None
+    stop_exit_code: int | None = None
+    stop_detail: str | None = None
+    stop_risk_reason: str | None = None
+    hard_halt: bool = False
+    retry_after_seconds: float | None = None
+    elapsed_seconds: float = 0.0
+    warnings: list[str] = field(default_factory=_empty_str_list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def load_task_harvest_batch_manifest(
+    manifest_path: Path | str,
+) -> list[GeminiTaskHarvestBatchItem]:
+    """Load and validate a task-harvest-batch JSON manifest (list or ``{\"items\": [...]}``)."""
+    path = Path(manifest_path).expanduser()
+    if not path.is_file():
+        raise GeminiConfigError(f"Task harvest batch manifest not found: {manifest_path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GeminiConfigError(
+            f"Failed to parse task harvest batch manifest {path}: {exc}"
+        ) from exc
+
+    entries: list[Any]
+    if isinstance(raw, list):
+        entries = cast("list[Any]", raw)
+    elif isinstance(raw, dict) and isinstance(cast("dict[str, Any]", raw).get("items"), list):
+        entries = cast("list[Any]", cast("dict[str, Any]", raw)["items"])
+    else:
+        raise GeminiConfigError(
+            f"Task harvest batch manifest {path} must be a JSON list or object with 'items' list."
+        )
+
+    items: list[GeminiTaskHarvestBatchItem] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise GeminiConfigError(f"Manifest item at index {idx} must be a JSON object.")
+        items.append(
+            GeminiTaskHarvestBatchItem.from_dict(cast("Mapping[str, Any]", entry), index=idx)
+        )
+    if not items:
+        raise GeminiConfigError(f"Task harvest batch manifest {path} contains zero items.")
+    return items
+
+
 def _try_parse_json(raw: str) -> tuple[bool, Any]:
     try:
         return True, json.loads(raw)

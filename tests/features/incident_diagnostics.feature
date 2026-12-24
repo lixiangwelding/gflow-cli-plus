@@ -19,7 +19,7 @@ Feature: Private incident diagnostics
   Scenario: Profile contention reports evidence but never reclaims
     Given another process holds the selected profile lease
     When a generation command starts
-    Then it exits with ProfileLockedError code 11 before Chrome launches
+    Then it exits with ProfileLockedError code 39 before Chrome launches
     And a metadata-only incident contains validated owner evidence
     And no lock file or process is deleted
 

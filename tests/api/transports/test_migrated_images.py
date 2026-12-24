@@ -650,12 +650,20 @@ def _i2i_request(tmp_path: Path) -> Any:
     return _request(prompt="x", ref_paths=(ref,))
 
 
+def _remote_ref_request() -> Any:
+    """In-project remote UUID ref: still requires classic composer (unported on agent-only)."""
+    return _request(
+        prompt="x",
+        refs=(ImageRef(name=REFERENCE, display_name="ref.png", in_project=True),),
+    )
+
+
 @pytest.mark.asyncio
 async def test_references_reload_past_an_intermittent_agent_only_composer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """An account normally on the classic composer is sometimes served the agent-only one,
-    which takes no references: a reload is free, so it comes before refusing."""
+    which takes no remote UUID references: a reload is free, so it comes before refusing."""
     import gflow_cli.api.transports.migrated_composer as mc
     from gflow_cli.api.transports import _mc_editor_gate
 
@@ -665,12 +673,12 @@ async def test_references_reload_past_an_intermittent_agent_only_composer(
     # Past the composer choice is the classic path, which is covered elsewhere.
     monkeypatch.setattr(
         mc.MigratedComposer,
-        "apply_image_settings",
+        "reference_existing",
         AsyncMock(side_effect=RuntimeError("reached classic path")),
     )
     page = MagicMock(url="https://flow.google.com/project/p1", reload=AsyncMock())
     with pytest.raises(RuntimeError, match="reached classic path"):
-        await mc.run_images(page, _i2i_request(tmp_path), project_id="p1")
+        await mc.run_images(page, _remote_ref_request(), project_id="p1")
     assert page.reload.await_count == 2
 
 
@@ -685,5 +693,5 @@ async def test_references_are_refused_when_the_agent_only_composer_stays(
     monkeypatch.setattr(mc.MigratedComposer, "ensure_editor", AsyncMock(return_value="agent_only"))
     page = MagicMock(url="https://flow.google.com/project/p1", reload=AsyncMock())
     with pytest.raises(FlowHostMigratedError):
-        await mc.run_images(page, _i2i_request(tmp_path), project_id="p1")
+        await mc.run_images(page, _remote_ref_request(), project_id="p1")
     assert page.reload.await_count == mc.AGENT_ONLY_RELOADS

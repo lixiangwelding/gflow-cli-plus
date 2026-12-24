@@ -81,6 +81,8 @@ class UiSessionMixin:
         # converts the N-parallel fan-out from generate_images_batch into N
         # sequential Page interactions, eliminating all race conditions.
         self._generate_lock: asyncio.Lock = asyncio.Lock()
+        self._standalone_telemetry: Any = None
+        self._standalone_telemetry_token: Any = None
 
     def apply_setup(self, config: TransportSetup) -> None:
         """Accept output/storage wiring publicly (SupportsTransportSetup seam).
@@ -215,6 +217,11 @@ class UiSessionMixin:
         cancelled: BaseException | None = None
         try:
             if self._owns_playwright and self._pw_cm is not None:
+                if self._standalone_telemetry is not None:
+                    await self._standalone_telemetry.mark_idle(
+                        detail="Flow UI automation closed (idle)",
+                        page=self._page,
+                    )
                 if self._ctx is not None:
                     # Bounded close + force-close fallback (issue #293) — same
                     # helper as FlowApiClient's teardown; this standalone path
@@ -238,6 +245,15 @@ class UiSessionMixin:
                     or cancelled
                 )
         finally:
+            if self._standalone_telemetry_token is not None:
+                from gflow_cli.live_browser_telemetry import _active_flow_telemetry  # noqa: PLC0415
+
+                tok, self._standalone_telemetry_token = self._standalone_telemetry_token, None
+                try:
+                    _active_flow_telemetry.reset(tok)
+                except ValueError:
+                    pass
+            self._standalone_telemetry = None
             # Release the profile lease last — after the context is closed and
             # the driver stopped (D3). No-op on the shared-page path (lease is
             # None). Field resets survive even a cancelled teardown.

@@ -36,6 +36,7 @@ from gflow_cli._cli_helpers import (
     _validate_project_id,
     apply_tool_option,
     default_project,
+    headed_option,
     out_file_option,
     output_format_option,
     run_with_handlers,
@@ -482,6 +483,9 @@ async def _run_upload(
                     local_path=image_path,
                 )
     finally:
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         recorder.close()
 
 
@@ -795,6 +799,7 @@ _ui_mode_option = click.option(
 )
 @out_file_option(help="Explicit output file path for the generated asset.")
 @click.option("--profile", default=None, help="Profile name (overrides default).")
+@headed_option
 @tool_option
 @click.option(
     "--transport",
@@ -1066,6 +1071,9 @@ def _execute_t2i_batch(
             ),
         )
     finally:
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         recorder.close()
     exit_code = render_image_batch_summary(outcomes, title=_T2I_PROJECT_TITLE)
     if exit_code != 0:
@@ -1394,6 +1402,9 @@ async def _run_t2i(
         )
         raise
     finally:
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         recorder.close()
 
 
@@ -1488,6 +1499,7 @@ _BATCH_TITLE = "gflow-cli image batch"
     ),
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
+@headed_option
 @tool_option
 @click.option(
     "--transport",
@@ -1567,6 +1579,9 @@ def batch(
             ),
         )
     finally:
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         recorder.close()
     exit_code = render_image_batch_summary(outcomes, title=_BATCH_TITLE)
     if exit_code != 0:
@@ -1666,6 +1681,7 @@ class _I2IParams:
     ),
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
+@headed_option
 @tool_option
 @click.option(
     "--transport",
@@ -1948,6 +1964,9 @@ async def _run_i2i(
         )
         raise
     finally:
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         recorder.close()
 
 

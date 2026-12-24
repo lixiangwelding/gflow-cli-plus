@@ -665,6 +665,7 @@ async def test_only_a_single_clip_text_run_finds_its_clip_by_prompt_1141(
     """Two clips of one run share a prompt, so a prompt match could never name one of them."""
     from unittest.mock import AsyncMock, MagicMock
 
+    from gflow_cli.api.transports import _mc_batch_observe
     from gflow_cli.api.transports import migrated_composer as mc
     from gflow_cli.api.transports.batchexecute import GenerationRecord
     from gflow_cli.api.video import GenerateVideoRequest, Mode
@@ -680,7 +681,9 @@ async def test_only_a_single_clip_text_run_finds_its_clip_by_prompt_1141(
             workflow_id="wf", project_id="p1", media_id="v1", status=3, video_url="https://x"
         )
     )
+    batch_mock = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr(mc, "MigratedComposer", lambda **_: composer)
+    monkeypatch.setattr(_mc_batch_observe, "run_video_batch", batch_mock)
     await mc.run_video(
         MagicMock(url="about:blank"),
         GenerateVideoRequest(prompt="a kite", mode=Mode.T2V, count=count),
@@ -690,4 +693,8 @@ async def test_only_a_single_clip_text_run_finds_its_clip_by_prompt_1141(
         download=False,
         on_started=None,
     )
-    assert composer.submit_and_observe.await_args.kwargs["adopt_prompt"] == expected
+    if count == 1:
+        assert composer.submit_and_observe.await_args.kwargs["adopt_prompt"] == expected
+    else:
+        assert batch_mock.await_count == 1
+        assert "adopt_prompt" not in batch_mock.await_args.kwargs

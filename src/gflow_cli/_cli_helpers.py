@@ -98,6 +98,7 @@ __all__ = [
     "bridge_params",
     "cli_leaves",
     "command_tree",
+    "headed_option",
     "help_json_path",
     "default_project",
     "out_file_option",
@@ -393,6 +394,28 @@ _TOOL_OPTION_HELP = (
     "endpoint via GFLOW_CLI_LLM_API_KEY and/or GFLOW_CLI_LLM_BASE_URL; falls back "
     "to the original prompt if unconfigured or on error."
 )
+
+
+def _apply_headed_option(
+    _ctx: click.Context,
+    _param: click.Parameter,
+    value: bool | None,
+) -> None:
+    from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+    set_cli_headless_override(None if value is None else (not value))
+
+
+def headed_option(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Reusable ``--headed/--headless`` Click option for Flow browser commands."""
+    return click.option(
+        "--headed/--headless",
+        "headed_override",
+        default=None,
+        expose_value=False,
+        callback=_apply_headed_option,
+        help="Open Chrome visibly on the desktop (--headed) or run headless (--headless).",
+    )(func)
 
 
 def tool_option(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -922,6 +945,9 @@ def run_with_handlers(
         # 2026-09-07 e2e sweep: six captures labelled `project rename` whose request
         # bodies were `project.createProject`. `sys.exit` raises SystemExit, so this
         # runs on every path out, including the error ones.
+        from gflow_cli.live_browser_telemetry import set_cli_headless_override
+
+        set_cli_headless_override(None)
         structlog.contextvars.unbind_contextvars("cli_command")
 
 

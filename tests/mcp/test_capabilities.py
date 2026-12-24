@@ -107,6 +107,16 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "tools show": None,
     "update": None,
     "video upscale": None,
+    "gemini login": None,
+    "gemini status": None,
+    "gemini chat": None,
+    "gemini image": None,
+    "gemini image-batch": None,
+    "gemini task-submit": None,
+    "gemini task-harvest": None,
+    "gemini task-submit-batch": None,
+    "gemini task-harvest-batch": None,
+    "gemini quota": None,
 }
 
 

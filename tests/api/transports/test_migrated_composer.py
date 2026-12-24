@@ -2428,10 +2428,10 @@ async def test_attach_is_upload_rejected_when_maseq_does_not_answer(
     monkeypatch.setattr(_mc_upload_frame, "FRAME_UPLOAD_S", 0.2)
     page = FakePage()
     page.dom.maseq_reply = "none"
-    with pytest.raises(MediaUploadRejectedError) as ei:
+    with pytest.raises(TransportTimeoutError) as ei:
         await MigratedComposer().attach_start_frame(page, PROJ, _png(tmp_path))
     assert ei.value.route == "batchexecute:maseQ"
-    assert EXIT_CODE_MAP[MediaUploadRejectedError] == 27
+    assert EXIT_CODE_MAP[TransportTimeoutError] == 9
     assert page.dom.picked == [] and not page.dom.picker_open
     # No dialog opened, so this stays the plain timeout — the terms wording must not
     # leak onto a run where nothing was asked of the user.
@@ -2448,12 +2448,14 @@ async def test_attach_names_the_one_time_terms_dialog_when_one_opens(
     said the upload "never reached Flow" and told the user to re-encode their image;
     it is neither the file nor the network."""
     from gflow_cli.api.transports.migrated_composer import MigratedComposer
+    from gflow_cli.errors import FlowConsentRequiredError
 
     monkeypatch.setattr(_mc_upload_frame, "FRAME_UPLOAD_S", 0.2)
     page = FakePage()
     page.dom.consent_dialog_on_upload = True
-    with pytest.raises(MediaUploadRejectedError) as ei:
+    with pytest.raises(FlowConsentRequiredError) as ei:
         await MigratedComposer().attach_start_frame(page, PROJ, _png(tmp_path))
+    assert EXIT_CODE_MAP[FlowConsentRequiredError] == 38
     assert "one-time upload-terms" in str(ei.value)
     assert "most likely" in str(ei.value)  # a count is evidence for a guess, not a fact
     assert "rights" in ei.value.remediation_hint
@@ -2477,7 +2479,7 @@ async def test_attach_does_not_blame_a_dialog_that_was_already_open(
     page = FakePage()
     page.dom.dialog_present = True  # already there before the file is chosen
     page.dom.maseq_reply = "none"
-    with pytest.raises(MediaUploadRejectedError) as ei:
+    with pytest.raises(TransportTimeoutError) as ei:
         await MigratedComposer().attach_start_frame(page, PROJ, _png(tmp_path))
     assert "one-time upload-terms" not in str(ei.value)
     assert "no upload request ever left the page" in str(ei.value)
@@ -2496,7 +2498,7 @@ async def test_attach_says_the_request_left_the_page_when_flow_just_never_answer
     monkeypatch.setattr(_mc_upload_frame, "FRAME_UPLOAD_S", 0.2)
     page = FakePage()
     page.dom.maseq_reply = "sent_no_reply"
-    with pytest.raises(MediaUploadRejectedError) as ei:
+    with pytest.raises(TransportTimeoutError) as ei:
         await MigratedComposer().attach_start_frame(page, PROJ, _png(tmp_path))
     assert "the request left the page and Flow did not answer" in str(ei.value)
     assert "one-time upload-terms" not in str(ei.value)
@@ -2512,17 +2514,34 @@ async def test_attach_keeps_exit_27_when_the_dialog_probe_itself_dies(
 ) -> None:
     """The probe must never become the failure it was added to describe. The likeliest
     reason no reply arrived is that the page died or navigated — in which case the dialog
-    count raises too, and letting that escape would swap a mapped exit 27 and its
+    count raises too, and letting that escape would swap a mapped exit 9 and its
     remediation for an unmapped traceback. Same lesson as #752, one surface over."""
     from gflow_cli.api.transports.migrated_composer import MigratedComposer
 
     monkeypatch.setattr(_mc_upload_frame, "FRAME_UPLOAD_S", 0.2)
     page = FakePage()
     page.dom.page_dies_on_upload = True
-    with pytest.raises(MediaUploadRejectedError) as ei:
+    with pytest.raises(TransportTimeoutError) as ei:
         await MigratedComposer().attach_start_frame(page, PROJ, _png(tmp_path))
-    assert EXIT_CODE_MAP[MediaUploadRejectedError] == 27
+    assert EXIT_CODE_MAP[TransportTimeoutError] == 9
     assert "no upload request ever left the page" in str(ei.value)
+
+
+async def test_attach_splits_5xx_and_429_from_upload_rejected_4xx(tmp_path: Path) -> None:
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer
+    from gflow_cli.errors import NetworkError, RateLimitError
+
+    page_503 = FakePage()
+    page_503.dom.maseq_reply = 503
+    with pytest.raises(NetworkError, match="503") as e503:
+        await MigratedComposer().attach_start_frame(page_503, PROJ, _png(tmp_path))
+    assert e503.value.status == 503 and EXIT_CODE_MAP[NetworkError] == 6
+
+    page_429 = FakePage()
+    page_429.dom.maseq_reply = 429
+    with pytest.raises(RateLimitError, match="429") as e429:
+        await MigratedComposer().attach_start_frame(page_429, PROJ, _png(tmp_path))
+    assert e429.value.status == 429 and EXIT_CODE_MAP[RateLimitError] == 4
 
 
 async def test_attach_is_upload_rejected_on_a_non_200_maseq(tmp_path: Path) -> None:
